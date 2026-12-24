@@ -1,0 +1,72 @@
+{
+  "deep_chain_64x90": {
+    "compression_ratio": 6.672845227062094,
+    "frame_count": 90,
+    "joint_count": 64,
+    "max_normalized_error_ratio": 0.9046346850666747,
+    "max_shell_error_mm": 0.09046346622136804,
+    "outcome": "Certified",
+    "packed_bytes": 34528,
+    "raw_bytes_estimate": 230400
+  },
+  "glb_humanoid_stride": {
+    "compression_ratio": 6.7924528301886795,
+    "frame_count": 60,
+    "joint_count": 24,
+    "max_normalized_error_ratio": 0.9222457049462961,
+    "max_shell_error_mm": 0.092224568164841,
+    "outcome": "Certified",
+    "packed_bytes": 8480,
+    "raw_bytes_estimate": 57600
+  },
+  "glb_mechanical_step_spline": {
+    "compression_ratio": 32.10526315789474,
+    "frame_count": 61,
+    "joint_count": 12,
+    "max_normalized_error_ratio": 0.7446348688816503,
+    "max_shell_error_mm": 0.07446348500705913,
+    "outcome": "Certified",
+    "packed_bytes": 912,
+    "raw_bytes_estimate": 29280
+  },
+  "humanoid_128x64_rigid": {
+    "compression_ratio": 13.141767323585505,
+    "frame_count": 64,
+    "joint_count": 128,
+    "max_normalized_error_ratio": 0.9042762785354367,
+    "max_shell_error_mm": 0.9001049270689873,
+    "outcome": "Certified",
+    "packed_bytes": 25168,
+    "raw_bytes_estimate": 330752
+  },
+  "humanoid_24x75_rigid": {
+    "compression_ratio": 5.418577981651376,
+    "frame_count": 75,
+    "joint_count": 24,
+    "max_normalized_error_ratio": 0.9038740130375983,
+    "max_shell_error_mm": 0.895933097462446,
+    "outcome": "Certified",
+    "packed_bytes": 13952,
+    "raw_bytes_estimate": 75600
+  },
+  "humanoid_65x120_rigid": {
+    "compression_ratio": 10.93612334801762,
+    "frame_count": 120,
+    "joint_count": 65,
+    "max_normalized_error_ratio": 0.8998384288724696,
+    "max_shell_error_mm": 0.8981473371685152,
+    "outcome": "Certified",
+    "packed_bytes": 29056,
+    "raw_bytes_estimate": 317760
+  },
+  "humanoid_65x120_scaled": {
+    "compression_ratio": 10.513499205929064,
+    "frame_count": 120,
+    "joint_count": 65,
+    "max_normalized_error_ratio": 0.9027146580456217,
+    "max_shell_error_mm": 0.9002001261201912,
+    "outcome": "Certified",
+    "packed_bytes": 30224,
+    "raw_bytes_estimate": 317760
+  }
+}

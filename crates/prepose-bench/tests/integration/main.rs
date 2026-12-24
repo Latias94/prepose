@@ -8,3 +8,5 @@ mod e2e;
 mod fuzz;
 mod parity;
 mod recipes;
+#[cfg(feature = "gltf-fixtures")]
+mod regression_baseline;

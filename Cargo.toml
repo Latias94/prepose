@@ -8,6 +8,8 @@ members = [
 ]
 exclude = [
     "crates/verim",
+    "fuzz",
+    "shootout/rust-runner",
 ]
 
 [workspace.package]

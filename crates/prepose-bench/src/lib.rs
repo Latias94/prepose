@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "gltf-fixtures")]
+pub mod gltf_loader;
+pub mod parity;
+
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use prepose::{DualQuat, JointVelocity, LocalPoseRef, NO_PARENT, RootMotionDelta, Transform, math};
 use prepose_cook::{
@@ -497,4 +501,47 @@ pub fn proptest_cases(default_cases: u32) -> u32 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(default_cases)
+}
+
+/// Serial cloth-like chain. Every rotation affects all downstream shell probes.
+pub fn make_deep_chain_fixture(joints: usize, frames: usize) -> HumanoidFixture {
+    assert!((1..=prepose::MAX_JOINTS).contains(&joints) && frames > 0);
+    let mut skeleton = RawSkeleton::default();
+    let mut clip = RawClip {
+        default_pose_source: prepose::DefaultPoseSource::SkeletonBindPose,
+        ..RawClip::default()
+    };
+    let mut inverse_bind = Vec::with_capacity(joints);
+    let offset = Vec3::new(0., -0.0625, 0.);
+    for j in 0..joints {
+        skeleton
+            .parents
+            .push(if j == 0 { NO_PARENT } else { (j - 1) as u16 });
+        skeleton.rest_pose.push(Transform::new(
+            if j == 0 { Vec3::ZERO } else { offset },
+            Quat::IDENTITY,
+            Vec3::ONE,
+        ));
+        inverse_bind.push(Affine3A::from_translation(-offset * j as f32));
+        let samples = (0..frames)
+            .map(|f| {
+                let phase = f as f32 / 75. - j as f32 / 32.;
+                algebraic_quat(
+                    0.05 * smooth_cos(phase),
+                    0.02 * smooth_sin(phase),
+                    0.08 * smooth_sin(phase * 1.5),
+                )
+            })
+            .collect();
+        clip.joints.push(RawJointTrack {
+            rotation: Some(RawKeyframeTrack::Uniform(samples)),
+            ..Default::default()
+        });
+    }
+    HumanoidFixture {
+        skeleton,
+        clip,
+        inverse_bind,
+        config: CookConfig::default(),
+    }
 }

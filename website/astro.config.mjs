@@ -46,7 +46,10 @@ export default defineConfig({
             'guides/afterpose-integration',
           ],
         },
-        { label: 'Benchmarks & scope', items: ['benchmarks/benchmarks', 'benchmarks/non-goals'] },
+        {
+          label: 'Benchmarks & scope',
+          items: ['benchmarks/benchmarks', 'benchmarks/cpp-shootout', 'benchmarks/non-goals'],
+        },
         {
           label: 'Reference',
           items: ['reference/sandbox', 'reference/crates-and-msrv', 'reference/contributing'],

@@ -1,39 +1,72 @@
 ---
 title: Measured performance
-description: Apple Silicon latency medians and layered-precision compression results.
+description: Apple Silicon kernel latencies, cold-cache crowd scaling, offline cook times and frozen compression baselines.
 ---
-The [v0.1 measurements](https://github.com/Latias94/prepose#measured-performance--compression) use Apple Silicon, release mode and a 65-joint humanoid with 120 frames at 30 Hz. Each row measures its stated kernel. Mounting and offline cooking are separate costs.
+
+The [v0.1 measurements](https://github.com/Latias94/prepose#measured-performance--compression) run on Apple Silicon (`release` profile, 100% safe Rust, bit-exact deterministic). Read alongside the [C++ comparison](../cpp-shootout/) for paired numbers against ACL 2.2 and ozz-animation on identical binary clips.
+
+## Single-character kernels (65 joints, 120 frames @ 30 Hz)
 
 | Operation | Median | Work |
 | --- | ---: | --- |
-| `sample_joint` | **36.5 ns** | O(1) local transform |
+| `sample_joint` | **36.5 ns** | $O(1)$ local transform |
 | `local_to_model_lod` | **169.7 ns** | 16 active joints with compiled ancestors |
 | `PoseBlender::blend_layers` | **395.2 ns** | Four layers, NEON Auto, **8.55×** vs Scalar4 |
-| `local_to_skinning_matrices` | **982.5 ns** | 65 joints and full Mat4 palette |
+| `local_to_skinning_matrices` | **982.5 ns** | 65 joints and full `Mat4` palette |
 | `local_to_dual_quats` | 3.12 µs | Rigid checks and signed continuity |
 | `sample_pose`, random scrub | **3.58 µs** | Motion matching seeks |
 | `sample_pose`, sequential | **3.59 µs** | Same rig in playback order |
 | `sample_pose_writer` | 4.16 µs | Direct array of transforms |
 | `sample_with_velocity` | 4.57 µs | Pose plus analytic velocities |
 
-The random and sequential medians differ by 0.01 µs. This is consistent with stateless seeking. For a single attachment, `sample_joint` gives a local transform. Add ancestor FK when budgeting its world position.
+The random and sequential medians differ by 0.01 µs, consistent with stateless seeking. For a single attachment, `sample_joint` returns a local transform; add ancestor FK when budgeting its world position.
 
-## Layered compression
+## Cold-cache crowd scaling (single CPU core)
 
-Contacts use 0.01 mm, limbs 0.1 mm, hands a 0.75 m socket shell and distal chains cosmetic precision.
+To avoid L1-cache illusions, `benches/crowd.rs` streams from a **2.08 MB bank of 16 distinct 65-joint × 120-frame clips** into per-character pose and matrix buffers on a single thread:
 
-| Joints × frames | Raw / packed | Maximum ρ | Result |
-| --- | ---: | ---: | --- |
-| 24 × 75 | 5.37× | 0.900 | Certified |
-| 65 × 120 | 11.03× | 0.902 | Certified |
-| 128 × 64 | 13.69× | 0.900 | Certified |
+| Active characters | Full pipeline (`2× sample` + 2-layer blend + 65j skinning) | Far-LOD fast lane (`1× sample` + 16j LOD FK) |
+| ---: | ---: | ---: |
+| 500 | **7.45 ms/frame** (67.1 K/s) | **3.46 ms/frame** (144.6 K/s) |
+| 1,000 | **15.79 ms/frame** (63.3 K/s) | **7.21 ms/frame** (138.7 K/s) |
+| 2,000 | **30.36 ms/frame** (65.9 K/s) | **14.28 ms/frame** (140.0 K/s) |
 
-`CookReport` estimates raw bytes as four times the frame count times the sum of ten components per joint, one per scalar and seven if root motion is present. Packed size includes metadata and padding. The [sandbox](../../sandbox/) generates its own motion, scalar tracks and metadata. Its ratios and browser timings vary independently.
+Deep-chain stress (`256 joints × 1,000 frames`, 33.3 s @ 30 Hz): `sample_pose_random_scrub` takes **17.93 µs**, `local_to_skinning_matrices` takes **3.96 µs**.
+
+## Offline cook throughput (`prepose-cook`)
+
+Full V2 bit-rate optimization, `BNDS`/`BFSL` emission and end-to-end real-decode certification. Serial and Rayon paths are enforced **100% byte-identical**:
+
+| Rig × frames | Serial (1 worker) | Parallel (`rayon`) | Speedup |
+| --- | ---: | ---: | ---: |
+| 24 joints × 75 frames | 30.42 ms | **9.76 ms** | 3.12× |
+| 65 joints × 120 frames | 142.05 ms | **31.43 ms** | 4.52× |
+| 128 joints × 64 frames | 168.71 ms | **52.21 ms** | 3.23× |
+
+## Frozen compression & glTF regression baselines
+
+CI enforces `crates/prepose-bench/baselines/v0.1.0_regression.json` (`packed_bytes <= baseline × 1.03` and `PrecisionOutcome::Certified`), covering layered procedural rigs, a 64-joint serial lever-arm chain and Khronos-validated `.glb` fixtures:
+
+| Baseline fixture | Packed bytes | Raw / packed | Max $\rho$ | Result |
+| --- | ---: | ---: | ---: | --- |
+| `humanoid_24x75_rigid` | 13,952 | 5.42× | 0.904 | Certified |
+| `humanoid_65x120_rigid` | 29,056 | 10.94× | 0.900 | Certified |
+| `humanoid_65x120_scaled` | 30,224 | 10.51× | 0.903 | Certified |
+| `humanoid_128x64_rigid` | 25,168 | 13.14× | 0.904 | Certified |
+| `deep_chain_64x90` | 34,528 | 6.67× | 0.905 | Certified |
+| `glb_humanoid_stride` (24j × 60f) | 8,480 | 6.79× | 0.922 | Certified |
+| `glb_mechanical_step_spline` (12j × 61f) | 912 | 32.11× | 0.745 | Certified |
 
 ## Reproduce locally
 
 ```sh
+# Single-character kernels & offline cook benchmarks
 cargo bench -p prepose-bench --bench pipeline
-```
 
-Record the CPU, selected SIMD backend, compiler, feature set and rig. Compare kernel medians on the same machine. A frame budget also needs animation scheduling, downstream solvers, transfers and rendering.
+# Cold-cache 500 / 1,000 / 2,000 character crowd & 256-joint deep chain
+cargo bench -p prepose-bench --bench crowd
+
+# True WebAssembly execution parity (portable Scalar4 and +simd128 Wasm128)
+cargo build -p prepose-bench --no-default-features --bin wasi_parity --target wasm32-wasip1 --release
+node scripts/run_wasi_parity.mjs target/wasm32-wasip1/release/wasi_parity.wasm --expect-wide4 Scalar4
+```

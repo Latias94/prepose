@@ -1,5 +1,7 @@
 //! Criterion throughput benchmarks for `prepose` runtime and `prepose-cook` compression.
 
+#![forbid(unsafe_code)]
+
 use core::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use glam::{Affine3A, Mat4, Quat, Vec3};
@@ -255,5 +257,31 @@ fn bench_decode_and_blend(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_decode_and_blend);
+fn bench_offline_cook(c: &mut Criterion) {
+    let mut group = c.benchmark_group("prepose_cook");
+    group.sample_size(10);
+    // CookConfig has no thread switch. Install the same cook in a single-worker
+    // Rayon pool for serial timing. With --no-default-features it is fully serial.
+    #[cfg(feature = "parallel")]
+    let serial = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for (joints, frames) in [(24, 75), (65, 120), (128, 64)] {
+        let input = make_humanoid_fixture(joints, frames, 0xCAFE_BABE, false);
+        let name = format!("cook_{joints}j_{frames}f");
+        let cook = || cook_fixture(black_box(&input));
+        group.bench_function(format!("{name}_serial"), |b| {
+            #[cfg(feature = "parallel")]
+            b.iter(|| serial.install(cook));
+            #[cfg(not(feature = "parallel"))]
+            b.iter(cook);
+        });
+        #[cfg(feature = "parallel")]
+        group.bench_function(format!("{name}_parallel"), |b| b.iter(cook));
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_decode_and_blend, bench_offline_cook);
 criterion_main!(benches);
