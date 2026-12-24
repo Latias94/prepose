@@ -13,9 +13,22 @@ inputs:
   cache:
     description: Enable the Cargo cache
     default: 'true'
+  save-cache:
+    description: Allow the main branch cache warmer to save dependencies
+    default: 'false'
+  cache-on-failure:
+    description: Run cache cleanup after failure (always disabled for cache writers)
+    default: 'true'
   cache-key:
     description: Build bucket shared across workflows on the same runner platform
     default: 'host-dev'
+  lookup-only:
+    description: Check for a cache hit without downloading artifacts
+    default: 'false'
+outputs:
+  cache-hit:
+    description: Whether the exact dependency key already exists
+    value: ${{ steps.cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -25,30 +38,22 @@ runs:
         TOOLCHAIN: ${{ inputs.toolchain }}
       run: |
         STABLE_TOOLCHAIN="1.100.0"
+        CACHE_SCHEMA="ci-v2"
         if [[ "$TOOLCHAIN" == stable ]]; then TOOLCHAIN="$STABLE_TOOLCHAIN"; fi
         echo "toolchain=$TOOLCHAIN" >> "$GITHUB_OUTPUT"
+        echo "schema=$CACHE_SCHEMA" >> "$GITHUB_OUTPUT"
     - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
         toolchain: ${{ steps.resolve.outputs.toolchain }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
-    - name: Prune older rust-cache entries on main
-      if: inputs.cache == 'true' && github.ref == 'refs/heads/main'
-      continue-on-error: true
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        CACHE_PREFIX: prepose-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
-      run: |
-        gh cache list --limit 100 --json id,key,createdAt \
-          --jq '.[] | select(.key | startswith(env.CACHE_PREFIX)) | .id' \
-          | tail -n +3 | xargs -r -n1 gh cache delete || true
     - id: cache
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         prefix-key: prepose-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}
-        shared-key: ci-v1
+        shared-key: ${{ steps.resolve.outputs.schema }}
         cache-bin: false
-        cache-on-failure: true
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        cache-on-failure: ${{ inputs.save-cache != 'true' && inputs.cache-on-failure == 'true' }}
+        save-if: ${{ inputs.save-cache == 'true' }}
+        lookup-only: ${{ inputs.lookup-only }}

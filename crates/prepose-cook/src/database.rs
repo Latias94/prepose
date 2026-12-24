@@ -1,4 +1,78 @@
-//! Deterministic, segment-granular PDB0 builder and real-decode certification.
+//! Deterministic, segment-granular `PDB0` / `PBCK` streaming database builder and
+//! real-decode certifier.
+//!
+//! [`build_database`] separates each cooked clip into a compact hot header (retaining
+//! sparse anchor keys, constants, clip ranges, root motion, and scalar curves) plus
+//! independently loadable `PBCK` bulk transform pages.
+//!
+//! # Example
+//!
+//! ```
+//! use glam::{Quat, Vec3};
+//! use prepose::{
+//!     BulkChunkView, ClipBinding, ClipView, DatabaseView, LocalPose, NO_PARENT,
+//!     SampleTier, SkeletonView, Transform, sample_time_from_seconds_f64,
+//! };
+//! use prepose_cook::{
+//!     CookConfig, DatabaseConfig, RawClip, RawJointTrack, RawKeyframeTrack,
+//!     RawSkeleton, build_database,
+//! };
+//!
+//! let skeleton = RawSkeleton {
+//!     parents: vec![NO_PARENT, 0],
+//!     rest_pose: vec![
+//!         Transform::IDENTITY,
+//!         Transform::new(Vec3::Y * 0.5, Quat::IDENTITY, Vec3::ONE),
+//!     ],
+//!     ..Default::default()
+//! };
+//! let clip = RawClip {
+//!     sample_rate_num: 30,
+//!     sample_rate_den: 1,
+//!     looping: true,
+//!     joints: vec![
+//!         RawJointTrack::default(),
+//!         RawJointTrack {
+//!             rotation: Some(RawKeyframeTrack::Uniform(
+//!                 (0..60).map(|f| Quat::from_rotation_z(0.25 * (f as f32 * 0.15).sin())).collect(),
+//!             )),
+//!             ..Default::default()
+//!         },
+//!     ],
+//!     ..Default::default()
+//! };
+//!
+//! let report = build_database(&[(&skeleton, &clip, &CookConfig::default())], &DatabaseConfig::default())?;
+//! let db = DatabaseView::parse(&report.database_header)?;
+//! let hot = ClipView::parse(&report.hot_clips[0])?;
+//! let rest = LocalPose::from_transforms(&skeleton.rest_pose);
+//! let sk = SkeletonView {
+//!     parents: &skeleton.parents,
+//!     rest_pose: rest.as_ref(),
+//!     skeleton_hash: hot.header().skeleton_hash,
+//! };
+//! let binding = ClipBinding::try_identity(&hot, &sk)?;
+//! let t = sample_time_from_seconds_f64(hot.header(), 0.4)?;
+//! let mut pose = LocalPose::identity(2, false);
+//!
+//! // Unmounted cold pages gracefully degrade to HotFallback.
+//! assert_eq!(
+//!     db.sample_pose(0, hot, t, binding.as_ref(), Some(rest.as_ref()), &(), &mut pose.as_mut())?,
+//!     SampleTier::HotFallback
+//! );
+//!
+//! // Mounting PBCK pages promotes sampling to certified FullResident quality.
+//! let mounted: Vec<Option<BulkChunkView<'_>>> = report
+//!     .chunks
+//!     .iter()
+//!     .map(|c| BulkChunkView::parse(&c.bytes).map(Some))
+//!     .collect::<Result<_, _>>()?;
+//! assert_eq!(
+//!     db.sample_pose(0, hot, t, binding.as_ref(), Some(rest.as_ref()), mounted.as_slice(), &mut pose.as_mut())?,
+//!     SampleTier::FullResident
+//! );
+//! # Ok::<(), Box<dyn core::error::Error>>(())
+//! ```
 
 use super::*;
 use CookError::{Overflow, Verification};

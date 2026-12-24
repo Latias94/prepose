@@ -1,4 +1,12 @@
-//! Wide-SIMD 5-backend bit-exact pose blending, additive/subtractive layers, and root blending (Track B).
+//! Wide-SIMD 5-backend bit-exact pose blending, additive/subtractive layers, and root blending.
+//!
+//! [`PoseBlender`] operates directly on `AoSoA<8>` buffers (`LocalPoseRef`, `LocalPoseMut`,
+//! `PoseAccumulatorMut`) with zero heap allocations, skipping scale streams completely for
+//! rigid rigs and aligning quaternion hemispheres canonically across `Scalar4`, `SSE2`,
+//! `AVX2`, `NEON`, and `Wasm128`.
+//!
+//! [`blend_root_motion`] combines per-layer [`RootMotionDelta`] displacements using either
+//! linear averaging or `DirectionAndLength` blending with deterministic cancellation fallback.
 
 use crate::error::BlendError;
 use crate::types::{
@@ -631,6 +639,21 @@ impl SimdDispatch for Additive<'_, '_> {
 }
 
 /// Blend positive finite contributions to a rigid root displacement.
+///
+/// # Example
+///
+/// ```
+/// use glam::{Quat, Vec3};
+/// use prepose::{RootMotionDelta, RootTranslationBlend, blend_root_motion};
+///
+/// let walk = RootMotionDelta { translation: Vec3::new(0.0, 0.0, 1.0), rotation: Quat::IDENTITY };
+/// let run = RootMotionDelta { translation: Vec3::new(0.0, 0.0, 3.0), rotation: Quat::IDENTITY };
+/// let blended = blend_root_motion(
+///     &[(walk, 0.5), (run, 0.5)],
+///     RootTranslationBlend::DirectionAndLength { cancel_eps: 1e-4 },
+/// );
+/// assert!((blended.translation.z - 2.0).abs() < 1e-6);
+/// ```
 pub fn blend_root_motion(
     layers: &[(RootMotionDelta, f32)],
     policy: RootTranslationBlend,

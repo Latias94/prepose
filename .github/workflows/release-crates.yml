@@ -143,6 +143,13 @@ jobs:
                 archive="$RUNNER_TEMP/$crate-$version.crate"
                 "${request[@]}" -f "$api/download" -o "$archive"
                 echo "$checksum  $archive" | sha256sum -c -
+                if ! tar -xOzf "$archive" "$crate-$version/.cargo_vcs_info.json" |
+                    jq -es --arg commit "$COMMIT" --arg path "crates/$crate" '
+                      length == 1 and (.[0] | .git.sha1 == $commit and .path_in_vcs == $path
+                        and (.git.dirty == null or .git.dirty == false))'; then
+                  echo "::error::Cannot verify clean source $COMMIT for $crate $version"
+                  exit 1
+                fi
                 echo "Verified existing $crate $version"
                 ;;
               404) echo "$crate" >> "$RUNNER_TEMP/missing-crates" ;;
@@ -210,8 +217,18 @@ jobs:
         run: *extract-notes
       - name: Create or update GitHub release
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --prerelease=false --draft=false --notes-file "$RUNNER_TEMP/notes.md"
-          else
+          errors="$RUNNER_TEMP/release-view.err"
+          not_found='^(release not found|HTTP 404: Not Found( \(https://api\.github\.com/[^[:space:]]+\))?)$'
+          if release=$(gh release view "$TAG" --json isDraft,isPrerelease,tagName 2>"$errors"); then
+            jq -e --arg tag "$TAG" '.tagName == $tag and (.isDraft | type == "boolean")
+              and (.isPrerelease | type == "boolean")' <<<"$release" >/dev/null
+            flags=(--prerelease=false)
+            if jq -e '.isDraft' <<<"$release" >/dev/null; then flags+=(--draft=false); fi
+            gh release edit "$TAG" "${flags[@]}" --notes-file "$RUNNER_TEMP/notes.md"
+          elif [[ "$(cat "$errors")" =~ $not_found ]]; then
             gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            cat "$errors" >&2
+            echo "::error::Could not look up the GitHub release for $TAG"
+            exit 1
           fi

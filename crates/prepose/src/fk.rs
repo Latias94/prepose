@@ -1,4 +1,47 @@
-//! Fast-path LOD forward kinematics, mapped skinning palettes, and dual-quaternion export (Track B).
+//! Fast-path LOD forward kinematics, mapped skinning palettes, and dual-quaternion export.
+//!
+//! Use [`local_to_model`] or [`local_to_skinning_matrices`] for full-rig evaluation,
+//! [`CompiledLodMask`] + [`local_to_model_lod`] for far-LOD crowd fast lanes,
+//! [`local_to_skinning_matrices_mapped`] / [`local_to_skinning_affines_mapped`] for
+//! glTF/mesh-order joint palettes, and [`local_to_dual_quats`] for rigid DQS skinning.
+//!
+//! # Far-LOD ancestor closure example
+//!
+//! ```
+//! # #[cfg(feature = "alloc")] {
+//! use glam::{Affine3A, Quat, Vec3};
+//! use prepose::{
+//!     CompiledLodMask, LocalPose, NO_PARENT, ScaleInheritance, SkeletonView, Transform,
+//!     local_to_model_lod,
+//! };
+//!
+//! let parents = [NO_PARENT, 0, 1, 0];
+//! let rest_transforms = [
+//!     Transform::IDENTITY,
+//!     Transform::new(Vec3::Y, Quat::IDENTITY, Vec3::ONE),
+//!     Transform::new(Vec3::Y, Quat::IDENTITY, Vec3::ONE),
+//!     Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE),
+//! ];
+//! let rest = LocalPose::from_transforms(&rest_transforms);
+//! let sk = SkeletonView { parents: &parents, rest_pose: rest.as_ref(), skeleton_hash: 0 };
+//!
+//! // Compile only joint 2 and its ancestors [0, 1, 2], skipping branch 3.
+//! let lod = CompiledLodMask::compile(&parents, &[2])?;
+//! assert_eq!(lod.active_joints(), &[0, 1, 2]);
+//!
+//! let mut models = [Affine3A::IDENTITY; 4];
+//! local_to_model_lod(
+//!     &sk,
+//!     rest.as_ref(),
+//!     lod.active_joints(),
+//!     Affine3A::IDENTITY,
+//!     ScaleInheritance::FullAffine,
+//!     &mut models,
+//! )?;
+//! assert_eq!(Vec3::from(models[2].translation), Vec3::Y * 2.0);
+//! # }
+//! # Ok::<(), prepose::FkError>(())
+//! ```
 
 use crate::{NO_PARENT, math};
 #[cfg(feature = "alloc")]

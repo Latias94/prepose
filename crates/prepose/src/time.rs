@@ -1,4 +1,7 @@
-//! Exact `SampleTime` conversion and sparse `resident_mask` O(1) lookup (Track A).
+//! Exact rational [`SampleTime`] / [`RootTime`] conversions and sparse `resident_mask` O(1) lookup.
+//!
+//! Frame indices and 16-bit sub-frame fractions (`alpha_u16`) avoid floating-point timeline
+//! drift across long playback spans and ensure bit-identical interval selection on every target.
 
 use crate::error::SampleError;
 use crate::format::{ClipHeader, SegmentDesc, full_resident_mask};

@@ -1,4 +1,8 @@
-//! Validated clip-to-skeleton track bindings (`Identity` / `Mapped` + coverage masks) (Track B).
+//! Validated clip-to-skeleton track bindings (`Identity` / `Mapped`) and coverage masks.
+//!
+//! Bindings resolve how a clip's joint tracks map onto a target skeleton once at load time,
+//! allowing zero-allocation validation ([`validate_binding_ref`]) and partial-rig playback
+//! with explicit [`MissingJointPolicy`] handling.
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;

@@ -1,4 +1,145 @@
-//! Deterministic offline animation compression and byte-level certification for `pclip` v0.1.
+//! Deterministic offline skeletal animation compressor, normalized V2 bit-rate optimizer,
+//! streaming database packer, and real-decode certifier targeting the [`prepose`] `pclip`
+//! v0.1 and `PDB0`/`PBCK` formats.
+//!
+//! [Documentation](https://latias94.github.io/prepose/) ·
+//! [Cooking & precision guide](https://latias94.github.io/prepose/guides/cooking-and-precision/) ·
+//! [Streaming database guide](https://latias94.github.io/prepose/guides/streaming-database/)
+//!
+//! `prepose-cook` accepts pure in-memory slices ([`RawSkeleton`] and [`RawClip`]) with zero
+//! DCC parser dependencies. Final emitted bytes are parsed and decoded through the real
+//! runtime [`prepose::ClipView`] and [`prepose::local_to_model`] before returning
+//! [`PrecisionOutcome::Certified`].
+//!
+//! # Precision budgets
+//!
+//! | Preset | Shell radius | Max error | Typical bones |
+//! | --- | ---: | ---: | --- |
+//! | [`BonePrecisionPreset::PrecisionContact`] | 3 cm | 0.01 mm | Pelvis, feet, contact effectors |
+//! | [`BonePrecisionPreset::StandardLimb`] | 3 cm | 0.1 mm | Spine, arms, legs (default) |
+//! | [`BonePrecisionPreset::SocketAttachment`] | Caller reach | 0.1 mm | Weapons, cameras, held props |
+//! | [`BonePrecisionPreset::Cosmetic`] | 3 cm | 1.0 mm | Hair, cloth, ribbons, tails |
+//!
+//! # Quick start: cook, certify, and sample
+//!
+//! ```
+//! use glam::{Quat, Vec3};
+//! use prepose::{
+//!     ClipBinding, ClipView, LocalPose, NO_PARENT, SkeletonView, Transform,
+//!     sample_time_from_seconds_f64,
+//! };
+//! use prepose_cook::{
+//!     BonePrecisionPreset, CookConfig, PrecisionOutcome, RawClip, RawJointTrack,
+//!     RawKeyframeTrack, RawSkeleton, cook,
+//! };
+//!
+//! let skeleton = RawSkeleton {
+//!     parents: vec![NO_PARENT, 0],
+//!     rest_pose: vec![
+//!         Transform::IDENTITY,
+//!         Transform::new(Vec3::Y * 0.5, Quat::IDENTITY, Vec3::ONE),
+//!     ],
+//!     ..Default::default()
+//! };
+//! let clip = RawClip {
+//!     sample_rate_num: 30,
+//!     sample_rate_den: 1,
+//!     looping: true,
+//!     joints: vec![
+//!         RawJointTrack::default(),
+//!         RawJointTrack {
+//!             rotation: Some(RawKeyframeTrack::Uniform(
+//!                 (0..30)
+//!                     .map(|f| Quat::from_rotation_z(0.3 * (f as f32 * 0.2).sin()))
+//!                     .collect(),
+//!             )),
+//!             ..Default::default()
+//!         },
+//!     ],
+//!     ..Default::default()
+//! };
+//!
+//! let report = cook(
+//!     &skeleton,
+//!     &clip,
+//!     &CookConfig {
+//!         per_bone_precision: vec![(1, BonePrecisionPreset::PrecisionContact)],
+//!         ..Default::default()
+//!     },
+//! )?;
+//! assert_eq!(report.precision_outcome, PrecisionOutcome::Certified);
+//!
+//! let view = ClipView::parse(&report.bytes)?;
+//! let rest = LocalPose::from_transforms(&skeleton.rest_pose);
+//! let sk = SkeletonView {
+//!     parents: &skeleton.parents,
+//!     rest_pose: rest.as_ref(),
+//!     skeleton_hash: view.header().skeleton_hash,
+//! };
+//! let binding = ClipBinding::try_identity(&view, &sk)?;
+//! let t = sample_time_from_seconds_f64(view.header(), 0.25)?;
+//! let mut pose = LocalPose::identity(2, false);
+//! view.sample_pose(t, binding.as_ref(), Some(rest.as_ref()), &mut pose.as_mut())?;
+//! # Ok::<(), Box<dyn core::error::Error>>(())
+//! ```
+//!
+//! # Base-pose-aware additive cooking
+//!
+//! Use [`compute_additive_clip`] (or attach [`RawClip::additive_base`] with
+//! [`RawAdditiveBase::Pose`] / [`RawAdditiveBase::Tracks`]) so the optimizer minimizes
+//! error on the **composed** `base ⊕ additive` model-space pose and certifies real runtime
+//! blending at both full (`1.0`) and half (`0.5`) weights:
+//!
+//! ```
+//! use glam::{Quat, Vec3};
+//! use prepose::{AdditiveMode, NO_PARENT, Transform};
+//! use prepose_cook::{
+//!     CookConfig, PrecisionOutcome, RawAdditiveBase, RawClip, RawJointTrack,
+//!     RawKeyframeTrack, RawSkeleton, compute_additive_clip, cook,
+//! };
+//!
+//! let skeleton = RawSkeleton {
+//!     parents: vec![NO_PARENT, 0],
+//!     rest_pose: vec![
+//!         Transform::IDENTITY,
+//!         Transform::new(Vec3::Y, Quat::IDENTITY, Vec3::ONE),
+//!     ],
+//!     ..Default::default()
+//! };
+//! let target = RawClip {
+//!     joints: vec![
+//!         RawJointTrack::default(),
+//!         RawJointTrack {
+//!             rotation: Some(RawKeyframeTrack::Uniform(vec![
+//!                 Quat::from_rotation_z(0.1),
+//!                 Quat::from_rotation_z(0.4),
+//!             ])),
+//!             ..Default::default()
+//!         },
+//!     ],
+//!     ..Default::default()
+//! };
+//! let additive = compute_additive_clip(
+//!     &skeleton,
+//!     &RawAdditiveBase::Pose(skeleton.rest_pose.clone()),
+//!     &target,
+//!     AdditiveMode::LocalRightMul,
+//! )?;
+//! let report = cook(&skeleton, &additive, &CookConfig::default())?;
+//! assert_eq!(report.precision_outcome, PrecisionOutcome::Certified);
+//! # Ok::<(), Box<dyn core::error::Error>>(())
+//! ```
+//!
+//! # Cold/Hot streaming databases (`PDB0` / `PBCK`)
+//!
+//! Use [`build_database`] to pack multiple clips into a compact hot directory plus
+//! independently streamable `PBCK` segment chunks with zero-alloc hot fallback.
+//!
+//! # Feature flags
+//!
+//! | Feature | Default | Effect |
+//! | --- | :---: | --- |
+//! | `rayon` | Yes | Parallelizes segment optimization and database cooking while guaranteeing 100% byte-identical output to single-threaded builds. |
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 

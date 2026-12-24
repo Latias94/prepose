@@ -3,6 +3,16 @@
 //! Every hot-path operation uses zero transcendentals, zero FMA, exact IEEE-754 `div`/`sqrt`
 //! (routed through `verim`), fixed dot-product reduction trees `((xx + yy) + (zz + ww))`,
 //! and canonical `dot < 0.0` hemisphere alignment.
+//!
+//! # Worker setup
+//!
+//! ```
+//! use prepose::{DeterministicFpGuard, SimdLevel, SimdMode};
+//!
+//! let _guard = DeterministicFpGuard::enter();
+//! assert_eq!(SimdLevel::resolve(SimdMode::Scalar4), SimdLevel::Scalar4);
+//! let _active = SimdLevel::resolve(SimdMode::Auto);
+//! ```
 
 use glam::{Affine3A, Mat3A, Mat4, Quat, Vec3, Vec3A};
 pub use verim::fp_guard::DeterministicFpGuard;

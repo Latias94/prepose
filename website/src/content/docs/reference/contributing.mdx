@@ -2,16 +2,23 @@
 title: Contributing
 description: Validate runtime, cooker and browser changes from a source checkout.
 ---
-Use a recent stable Rust toolchain, `cargo-nextest` and the `wasm32-unknown-unknown` target. Keep new runtime kernels allocation-free and route floating-point operations through `prepose::math`. Add a minimal regression case for format changes, including malformed input and a real-decode round trip.
+Use a recent stable Rust toolchain, `cargo-nextest` and the `wasm32-unknown-unknown` / `wasm32-wasip1` targets. Keep new runtime kernels allocation-free and route floating-point operations through `prepose::math`. Add a minimal regression case for format changes, including malformed input and a real-decode round trip. See the repository's [CONTRIBUTING.md](https://github.com/Latias94/prepose/blob/main/CONTRIBUTING.md) for the full contributor and crates.io OIDC release checklist.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo nextest run --workspace --all-features
-cargo check -p prepose --no-default-features
-cargo check -p prepose --no-default-features --features alloc
-cargo check -p prepose --target wasm32-unknown-unknown --no-default-features
-RUSTFLAGS="-C target-feature=+simd128" cargo check -p prepose --target wasm32-unknown-unknown --no-default-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --locked --workspace --all-features
+cargo test --locked --doc --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
+cargo check --locked -p prepose --no-default-features
+cargo check --locked -p prepose --no-default-features --features alloc
+cargo check --locked -p prepose --target thumbv7em-none-eabi --no-default-features
+cargo check --locked -p prepose --target wasm32-unknown-unknown --no-default-features
+RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p prepose --target wasm32-unknown-unknown --no-default-features
+cargo run -p prepose-cook --example basic_cook_and_skin
+cargo run -p prepose-cook --example blend_and_root_motion
+cargo run -p prepose-cook --example streaming_database
+cargo run -p prepose-cook --example afterpose_handoff
 ```
 
 ## Preview the documentation
