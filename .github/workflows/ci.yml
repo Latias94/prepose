@@ -1,0 +1,216 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  RUST_BACKTRACE: '1'
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      website: ${{ steps.paths.outputs.website }}
+      wasm: ${{ steps.paths.outputs.wasm }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Reject checked-in WebAssembly binaries
+        run: |
+          if git ls-files --error-unmatch -- '*.wasm' 2>/dev/null; then
+            echo '::error::Generate the sandbox from source and remove tracked .wasm files.'
+            exit 1
+          fi
+      - name: Classify changes
+        id: paths
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          rust=false
+          website=false
+          wasm=false
+          if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/paths"
+            while IFS= read -r -d '' file; do
+              case "$file" in
+                website/*) website=true ;;
+                .github/workflows/pages.yml|.github/actions/setup-wasm-tools/*|scripts/build_wasm_sandbox.py)
+                  website=true; wasm=true ;;
+                Cargo.toml|Cargo.lock|.github/actions/install-rust/*|.github/workflows/ci.yml|\
+                crates/prepose/*|crates/prepose-cook/*|crates/prepose-sandbox/*|crates/verim/*)
+                  website=true; rust=true; wasm=true ;;
+                *.md|LICENSE-*|.github/dependabot.yml) ;;
+                crates/prepose-bench/*) rust=true ;;
+                *) rust=true; wasm=true ;;
+              esac
+            done < "$RUNNER_TEMP/paths"
+          else
+            rust=true
+            wasm=true
+            website=true
+          fi
+          printf 'rust=%s\nwebsite=%s\nwasm=%s\n' "$rust" "$website" "$wasm" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/install-rust
+        with:
+          components: rustfmt
+          cache: 'false'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: cargo fmt --all -- --check
+      - run: |
+          python3 -B scripts/build_wasm_sandbox.py --self-test
+          python3 -B scripts/check_determinism_hygiene.py
+          python3 -B scripts/check_determinism_hygiene.py --self-test
+          python3 -B scripts/check_release_version.py check
+          python3 -B scripts/check_release_version.py --self-test
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
+
+  lint-and-docs:
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          components: clippy
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked -p prepose --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --locked -p prepose-cook --all-targets --no-default-features -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked -p prepose --no-default-features --features alloc --no-deps
+      - run: cargo test --locked --doc --workspace --all-features
+
+  msrv:
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          toolchain: '1.85.0'
+          cache: 'false'
+      - run: |
+          cargo check --locked -p prepose --lib --no-default-features
+          cargo check --locked -p prepose --lib --no-default-features --features alloc,bytemuck,serde
+          cargo check --locked -p prepose --lib --all-features
+          cargo check --locked -p prepose-cook --lib --no-default-features
+          cargo check --locked -p prepose-cook --lib --all-features
+      - uses: ./.github/actions/install-rust
+        with:
+          toolchain: '1.89.0'
+          cache: 'false'
+      - run: cargo check --locked -p prepose-bench --all-targets
+
+  no-std-and-wasm:
+    needs: preflight
+    if: needs.preflight.outputs.wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          targets: wasm32-unknown-unknown,thumbv7em-none-eabi
+          cache-key: wasm
+      - run: |
+          cargo check --locked -p prepose --no-default-features
+          cargo check --locked -p prepose --no-default-features --features alloc
+          cargo check --locked -p prepose --target thumbv7em-none-eabi --no-default-features
+          cargo check --locked -p prepose --target wasm32-unknown-unknown --no-default-features --features alloc,bytemuck,serde
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p prepose --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked -p prepose-sandbox --lib --target wasm32-unknown-unknown
+
+  test:
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Reserve macOS ARM64 golden-hash runs for main, merge queues, and manual runs.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: nextest
+      - if: runner.os != 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Run full workspace test suite including 5-backend BLAKE3 golden hash
+        env:
+          PROPTEST_CASES: '256'
+        run: cargo nextest run --locked --profile ci --workspace --all-features
+      - run: cargo test --locked -p prepose --no-default-features
+      - run: cargo test --locked -p prepose-cook --no-default-features
+
+  website:
+    needs: preflight
+    if: needs.preflight.outputs.website == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          targets: wasm32-unknown-unknown
+          cache-key: wasm
+      - uses: ./.github/actions/setup-wasm-tools
+        with:
+          binaryen: 'true'
+      - run: python3 -B scripts/build_wasm_sandbox.py --profile dist --out website/public/sandbox/pkg
+      - run: npm ci --prefix website --ignore-scripts && npm run build --prefix website
+      - run: |
+          test -s website/dist/index.html
+          test -s website/dist/sandbox/index.html
+          test -s website/dist/sandbox/pkg/prepose_sandbox_bg.wasm

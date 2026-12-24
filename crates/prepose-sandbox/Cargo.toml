@@ -1,0 +1,21 @@
+[package]
+name = "prepose-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.89"
+publish = false
+description = "Interactive WebAssembly playground for prepose and prepose-cook."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+prepose = { workspace = true, features = ["std"] }
+prepose-cook = { workspace = true, default-features = false }
+glam = { workspace = true, features = ["std"] }
+blake3.workspace = true
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

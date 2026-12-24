@@ -1,0 +1,217 @@
+name: Release crates
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vX.Y.Z tag (defaults to selected tag or rehearsal at HEAD)
+        required: false
+        type: string
+      dry_run:
+        description: Package and verify publishable crates without publishing
+        type: boolean
+        default: true
+
+permissions: {}
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'dry-run' || (inputs.tag || github.ref_name) }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - name: Select exact commit or requested tag
+        id: source
+        env:
+          TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ -z "$TAG" && "$DRY_RUN" != true ]]; then
+            echo '::error::Publishing requires an existing tag.'
+            exit 1
+          fi
+          if [[ -n "$TAG" && ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Expected a vX.Y.Z release tag.'
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          ref=$GITHUB_SHA
+          if [[ -n "$REQUESTED_TAG" ]]; then ref="refs/tags/$REQUESTED_TAG"; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          cache: 'false'
+          components: clippy,rustfmt
+      - name: Validate release version and freeze commit
+        id: release
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          if [[ -z "$TAG" ]]; then TAG="v$(python3 -B scripts/check_release_version.py check)"; fi
+          python3 -B scripts/check_release_version.py check --tag "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Extract versioned changelog section
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: &extract-notes |
+          awk -v section="[${RELEASE_TAG#v}]" '
+            $1 == "##" { if (found) exit; found = ($2 == section); next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || {
+            echo "::error::Missing release notes for $RELEASE_TAG"
+            exit 1
+          }
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: nextest
+      - run: cargo fmt --all -- --check
+      - run: python3 -B scripts/check_determinism_hygiene.py
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo nextest run --locked --profile ci --workspace --all-features
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
+      - run: cargo package --locked --registry crates-io -p prepose -p prepose-cook
+
+  publish-crates:
+    needs: verify
+    if: github.event_name == 'push' || !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/prepose
+    outputs:
+      tag: ${{ needs.verify.outputs.tag }}
+      commit: ${{ needs.verify.outputs.commit }}
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      COMMIT: ${{ needs.verify.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-rust
+        with:
+          cache: 'false'
+      - name: Confirm tag identifies verified commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: &check-tag |
+          remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          if [[ "$remote" != "$COMMIT" || "$(git rev-parse HEAD)" != "$COMMIT" ]]; then
+            echo "::error::Tag $TAG no longer identifies $COMMIT"
+            exit 1
+          fi
+      - name: Preflight publishable crates
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          crates=(prepose prepose-cook)
+          : > "$RUNNER_TEMP/missing-crates"
+          request=(curl -sSL --retry 4 --retry-all-errors --max-time 30
+            -A "prepose-release (https://github.com/$GITHUB_REPOSITORY)")
+          for crate in "${crates[@]}"; do
+            api="https://crates.io/api/v1/crates/$crate/$version"
+            status=$("${request[@]}" -o "$RUNNER_TEMP/version.json" -w '%{http_code}' "$api")
+            case "$status" in
+              200)
+                if ! checksum=$(jq -er '.version | select(.yanked == false) |
+                    .checksum | select(test("^[0-9a-f]{64}$"))' "$RUNNER_TEMP/version.json"); then
+                  echo "::error::Yanked version or invalid registry metadata for $crate $version"
+                  exit 1
+                fi
+                archive="$RUNNER_TEMP/$crate-$version.crate"
+                "${request[@]}" -f "$api/download" -o "$archive"
+                echo "$checksum  $archive" | sha256sum -c -
+                echo "Verified existing $crate $version"
+                ;;
+              404) echo "$crate" >> "$RUNNER_TEMP/missing-crates" ;;
+              *) echo "::error::Registry returned HTTP $status for $crate $version"; exit 1 ;;
+            esac
+          done
+          if [[ -s "$RUNNER_TEMP/missing-crates" ]]; then echo 'missing=true' >> "$GITHUB_OUTPUT"; fi
+      - id: auth
+        if: steps.preflight.outputs.missing == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish missing crates in dependency order
+        if: steps.preflight.outputs.missing == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          while read -r crate; do
+            remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+            if [[ "$remote" != "$COMMIT" || "$(git rev-parse HEAD)" != "$COMMIT" ]]; then
+              echo "::error::Tag $TAG no longer identifies $COMMIT"
+              exit 1
+            fi
+            cargo publish --locked -p "$crate" --registry crates-io
+            index="https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate"
+            deadline=$((SECONDS + 300))
+            while true; do
+              remaining=$((deadline - SECONDS))
+              if (( remaining <= 0 )); then
+                echo "::error::Timed out waiting for $crate $version in sparse index"
+                exit 1
+              fi
+              if curl -fsSL --max-time "$((remaining < 10 ? remaining : 10))" "$index" |
+                  jq -es --arg v "$version" 'any(.[]; .vers == $v and .yanked == false)' >/dev/null; then
+                break
+              fi
+              remaining=$((deadline - SECONDS))
+              if (( remaining > 0 )); then sleep "$((remaining < 5 ? remaining : 5))"; fi
+            done
+          done < "$RUNNER_TEMP/missing-crates"
+
+  github-release:
+    needs: publish-crates
+    if: github.event_name == 'push' || !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.publish-crates.outputs.tag }}
+      COMMIT: ${{ needs.publish-crates.outputs.commit }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish-crates.outputs.commit }}
+          persist-credentials: false
+      - name: Confirm release tag
+        run: *check-tag
+      - name: Extract versioned changelog section
+        env:
+          RELEASE_TAG: ${{ needs.publish-crates.outputs.tag }}
+        run: *extract-notes
+      - name: Create or update GitHub release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --prerelease=false --draft=false --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
