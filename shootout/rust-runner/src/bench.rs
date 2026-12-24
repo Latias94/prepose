@@ -1,4 +1,4 @@
-use crate::clip::{Clip, SplitMix, Trs, contact};
+use crate::clip::{Clip, SplitMix, Trs};
 use glam::{Affine3A, Quat, Vec3};
 use prepose::math;
 use prepose::{
@@ -100,7 +100,7 @@ fn raw_pose(c: &Clip, t: SampleTime, out: &mut [Transform]) {
         *x = raw_joint(c, t, j);
     }
 }
-fn raw(c: &Clip, dir: &Path, s: &Schedule) -> io::Result<Value> {
+fn raw(c: &Clip, dir: &Path, s: &Schedule, target: Option<usize>) -> io::Result<Value> {
     dump(dir, c, "raw_trs", |t, out| raw_pose(c, t, out))?;
     let mut pose = c.rest.clone();
     let mut decode = |t| {
@@ -109,9 +109,9 @@ fn raw(c: &Clip, dir: &Path, s: &Schedule) -> io::Result<Value> {
     };
     let sequential = s.time(&s.sequential, &mut decode);
     let random = s.time(&s.random, decode);
-    let joint = (c.n > 37).then(|| {
+    let joint = target.map(|j| {
         s.time(&s.random, |t| {
-            black_box(raw_joint(c, t, 37));
+            black_box(raw_joint(c, t, j));
         })
     });
     let layers: [_; 4] = std::array::from_fn(|i| {
@@ -154,7 +154,7 @@ fn raw(c: &Clip, dir: &Path, s: &Schedule) -> io::Result<Value> {
     });
     Ok(
         json!({"clip":c.name,"engine":"raw_trs","bytes":c.keys.len()*40,"cook_ms":null,
-        "rayon_ms":null,"sequential_ns":sequential,"random_ns":random,"joint_ns":joint,
+        "rayon_ms":null,"sequential_ns":sequential,"random_ns":random,"joint_ns":joint,"joint_index":target,
         "blend_ns":blend,"fk_ns":fk,"schedule":s.fingerprint}),
     )
 }
@@ -172,9 +172,15 @@ fn measure_cook(trials: usize, mut build: impl FnMut() -> CookReport) -> (CookRe
     (report, samples[trials / 2] as f64 / 1e6)
 }
 
-pub fn run(c: &Clip, dir: &Path, trials: usize, cooks: usize) -> io::Result<Vec<Value>> {
+pub fn run(
+    c: &Clip,
+    dir: &Path,
+    trials: usize,
+    cooks: usize,
+    target: Option<usize>,
+) -> io::Result<Vec<Value>> {
     let s = Schedule::new(c.frames, trials);
-    let mut rows = vec![raw(c, dir, &s)?];
+    let mut rows = vec![raw(c, dir, &s, target)?];
     let skeleton = RawSkeleton {
         parents: c.parents.clone(),
         rest_pose: c.rest.clone(),
@@ -202,7 +208,7 @@ pub fn run(c: &Clip, dir: &Path, trials: usize, cooks: usize) -> io::Result<Vec<
         let mut config = CookConfig::default();
         if engine == "prepose_layered" {
             for j in 0..c.n {
-                let rule = if contact(j) || j == 0 {
+                let rule = if c.contacts.contains(&j) || j == 0 {
                     BonePrecisionPreset::PrecisionContact
                 } else if j >= 21 {
                     BonePrecisionPreset::Cosmetic
@@ -247,9 +253,9 @@ pub fn run(c: &Clip, dir: &Path, trials: usize, cooks: usize) -> io::Result<Vec<
         };
         let sequential = s.time(&s.sequential, &mut decode);
         let random = s.time(&s.random, decode);
-        let joint = (c.n > 37).then(|| {
+        let joint = target.map(|j| {
             s.time(&s.random, |t| {
-                black_box(clip.sample_joint(t, 37, Some(c.rest[37])).unwrap());
+                black_box(clip.sample_joint(t, j, Some(c.rest[j])).unwrap());
             })
         });
         let poses: [_; 4] = std::array::from_fn(|i| {
@@ -289,9 +295,11 @@ pub fn run(c: &Clip, dir: &Path, trials: usize, cooks: usize) -> io::Result<Vec<
             .unwrap();
             black_box(&models);
         });
-        rows.push(json!({"clip":c.name,"engine":engine,"bytes":report.bytes.len(),"cook_ms":ms,
+        rows.push(json!({"clip":c.name,"engine":engine,"bytes":report.bytes.len(),
+            "precision_outcome":format!("{:?}",report.precision_outcome),"max_normalized_error_ratio":report.max_normalized_error_ratio,
+            "diagnostics":report.diagnostics.iter().map(|d|format!("{d:?}")).collect::<Vec<_>>(),"cook_ms":ms,
             "rayon_ms":rayon_ms,"rayon_threads":parallel.current_num_threads(),"sequential_ns":sequential,
-            "random_ns":random,"joint_ns":joint,"blend_ns":blend,"fk_ns":fk,"schedule":s.fingerprint}));
+            "random_ns":random,"joint_ns":joint,"joint_index":target,"blend_ns":blend,"fk_ns":fk,"schedule":s.fingerprint}));
     }
     Ok(rows)
 }

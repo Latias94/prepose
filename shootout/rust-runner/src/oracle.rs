@@ -1,4 +1,4 @@
-use crate::clip::{Clip, Trs, contact, read_dump};
+use crate::clip::{Clip, Trs, read_dump};
 use glam::{DAffine3, DVec3};
 use serde_json::{Value, json};
 use std::{io, path::Path};
@@ -44,7 +44,14 @@ fn shell_mm(a: DAffine3, b: DAffine3, r: f64) -> f64 {
     }
     worst * 1000.
 }
-pub fn run(c: &Clip, dir: &Path) -> io::Result<Vec<Value>> {
+pub type Samples = std::collections::BTreeMap<&'static str, Vec<f64>>;
+
+pub fn p99(errors: &mut [f64]) -> f64 {
+    let rank = (errors.len() * 99).div_ceil(100) - 1;
+    *errors.select_nth_unstable_by(rank, f64::total_cmp).1
+}
+
+pub fn run(c: &Clip, dir: &Path, mut pooled: Option<&mut Samples>) -> io::Result<Vec<Value>> {
     let reference = models(c, &c.keys, false);
     let mut rows = vec![];
     for engine in [
@@ -67,7 +74,7 @@ pub fn run(c: &Clip, dir: &Path) -> io::Result<Vec<Value>> {
             let j = i % c.n;
             let e = shell_mm(a, b, c.radii[j] as f64);
             assert!(e.is_finite());
-            if contact(j) {
+            if c.contacts.contains(&j) {
                 foot = foot.max(e);
             }
             if i > 0 && e > errors[peak] {
@@ -75,11 +82,14 @@ pub fn run(c: &Clip, dir: &Path) -> io::Result<Vec<Value>> {
             }
             errors.push(e);
         }
-        errors.sort_unstable_by(f64::total_cmp);
+        if let Some(all) = pooled.as_deref_mut() {
+            all.entry(engine).or_default().extend_from_slice(&errors);
+        }
+        let max_mm = errors[peak];
         rows.push(json!({
-            "clip": c.name, "engine": engine, "max_mm": errors.last(),
+            "clip": c.name, "engine": engine, "max_mm": max_mm,
             "peak_joint": peak % c.n, "peak_frame": (peak / c.n) as f64 * 0.5,
-            "p99_mm": errors[(errors.len()*99).div_ceil(100)-1],
+            "p99_mm": p99(&mut errors),
             "contact_mm": foot, "joint_samples": errors.len()
         }));
     }
@@ -89,6 +99,14 @@ pub fn run(c: &Clip, dir: &Path) -> io::Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pooled_nearest_rank_weights_each_joint_sample_equally() {
+        let mut errors = vec![0.; 99];
+        errors.push(100.);
+        assert_eq!(p99(&mut errors), 0.);
+        errors.push(1.);
+        assert_eq!(p99(&mut errors), 1.);
+    }
     #[test]
     fn translation_and_negative_axis_add() {
         let a = DAffine3::from_scale_rotation_translation(
@@ -114,7 +132,8 @@ mod tests {
         let mut child = identity;
         child.0[0] = 2.;
         let c = Clip {
-            name: "scale",
+            name: "scale".into(),
+            contacts: vec![],
             n: 2,
             frames: 2,
             parents: vec![prepose::NO_PARENT, 0],

@@ -21,6 +21,8 @@ import Mermaid from '../../components/Mermaid.astro';
   <LinkCard title="Seek without a cursor" description="Resolve one joint with rank checkpoints and bit prefixes, even after frame stripping." href="./concepts/pclip-wire-format/" />
   <LinkCard title="Blend across five backends" description="Use the same layer order and get the same bits on desktop, mobile and WebAssembly." href="./concepts/determinism-and-simd/" />
   <LinkCard title="Drive the character" description="Accumulate root displacement across loops and sample morph and IK curves on the pose clock." href="./guides/root-motion-and-scalars/" />
+  <LinkCard title="Stream cold segments on demand" description="Cut resident animation RAM with PDB0 databases and zero-alloc hot fallback." href="./guides/streaming-database/" />
+  <LinkCard title="Decode crowds on WebGPU" description="Run normative WGSL Mega-SSBO decode and BFSL forward kinematics on the GPU." href="./guides/webgpu-compute/" />
 </CardGrid>
 
 ## Measured compression
@@ -29,8 +31,8 @@ The layered benchmark assigns different tolerances to contacts, limbs, sockets a
 
 | Joints | Frames | Raw / packed | Max ρ | Real-decode result |
 | ---: | ---: | ---: | ---: | --- |
-| 24 | 75 | **5.37×** | 0.900 | Certified |
-| 65 | 120 | **11.03×** | 0.902 | Certified |
-| 128 | 64 | **13.69×** | 0.900 | Certified |
+| 24 | 75 | **5.42×** | 0.904 | Certified |
+| 65 | 120 | **10.94×** | 0.900 | Certified |
+| 128 | 64 | **13.14×** | 0.904 | Certified |
 
 [Read the benchmark setup](./benchmarks/benchmarks/) or [cook a different motion in the sandbox](./sandbox/).

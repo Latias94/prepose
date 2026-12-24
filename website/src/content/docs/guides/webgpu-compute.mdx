@@ -1,0 +1,37 @@
+---
+title: WebGPU WGSL compute pipeline
+description: Normative Mega-SSBO WGSL decode and BFSL depth-bucketed GPU FK compute shaders verified against CPU on Apple Metal.
+---
+
+Because `pclip` v0.1 stores every section as 16-byte-aligned little-endian `u32` words with a dual-`u32` LSB bit reader (zero `u64` ops) and optional `BFSL` depth-bucketed FK schedules, raw `pclip` bytes upload directly into a single **WebGPU Mega-SSBO** with zero CPU decompression or repacking.
+
+## Exported `#![no_std]` shader module (`prepose::shaders`)
+
+`prepose` exports the normative WGSL sources and POD uniform/instance ABI structs with **zero GPU dependencies** (`#![no_std]`, `#![forbid(unsafe_code)]`, optional `bytemuck`):
+
+- `prepose::shaders::PCLIP_DECODE_WGSL` ([`pclip_decode.wgsl`](https://github.com/Latias94/prepose/blob/main/crates/prepose/shaders/pclip_decode.wgsl)): Batched multi-instance Mega-SSBO decoder supporting arbitrary `clip_word_offset`, sparse `resident_mask`, `STEP` holds, all width codes (`0`, `1..=23`, `30`, `31`), uniform/3D scale, `SkeletonBindPose` / `Identity` defaults, Drop-Largest quaternion reconstruction and shortest-arc NLERP into 48-byte ABI-identical `Transform`s.
+- `prepose::shaders::PCLIP_FK_BFSL_WGSL` ([`pclip_fk_bfsl.wgsl`](https://github.com/Latias94/prepose/blob/main/crates/prepose/shaders/pclip_fk_bfsl.wgsl)): Depth-bucketed compute FK driven directly by the `BFSL` metadata TLV — dispatches once per tree depth (`0..=max_depth`) with zero data races, supporting both `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), emitting model and GPU skinning `mat4x4<f32>` palettes.
+- POD ABI structs: `GpuDecodeInstance` and `GpuFkLevelParams`.
+
+## Real GPU parity verification (Apple M4 Pro · Metal · `wgpu 31`)
+
+The standalone [`gpu-verify/`](https://github.com/Latias94/prepose/tree/main/gpu-verify) workspace validates both WGSL shaders with `naga 31` (headless) and executes end-to-end Mega-SSBO GPU compute decoding + `BFSL` FK + skinning on real hardware against CPU `prepose`:
+
+- **Adapter:** Apple M4 Pro (Metal, IntegratedGpu)
+- **Coverage:** 3 rigs, 5 clips (24j rigid, 65j non-uniform scaled, sparse stripped frames, escape widths `30`/`31`, wide widths `18..=23`, multi-clip Mega-SSBO pooling), 762 poses, **24,468 joint-samples per scale mode**
+
+| CPU ↔ Metal GPU max absolute error | Measured | Gate |
+| --- | ---: | ---: |
+| Local translation | **`5.96e-8`** | `< 1e-5` |
+| Local rotation (direct sign-checked XYZW) | **`1.19e-7`** | `< 1e-5` |
+| Local scale | **`2.38e-7`** | `< 1e-5` |
+| Model matrices (`FullAffine` & `IgnoreParentScale`) | **`1.55e-6`** | `< 1e-4` |
+| GPU skinning matrices (`Mat4`) | **`1.91e-6`** | `< 1e-4` |
+
+**Batched Metal dispatch:** 1,000 instances (33,132 joints) decoded in one compute pass in **`1.07 ms`** (submit through GPU completion, excluding readback).
+
+## Reproduce locally
+
+```sh
+cargo test --manifest-path gpu-verify/Cargo.toml -- --nocapture
+```

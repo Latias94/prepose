@@ -44,6 +44,12 @@ For translation difference `d`, linear matrix difference `D` and shell radius `r
 
 The cooker parses the emitted bytes, samples frames and half frames, then compares reference and decoded FK with both high-precision math and real `f32` `local_to_model`. It can retry without stripping and raise widths. Inspect `precision_outcome` even on `Ok`. Reject `BestEffortExceeded` when the asset requires certification. The maximum normalized ratio ρ must be at most one. The probe grid does not guarantee a bound at every continuous instant or after arbitrary runtime blending.
 
+## Optimize additive clips against a base pose
+
+When cooking a local or mesh-space additive clip (`AdditiveMode::LocalAdditive` or `AdditiveMode::MeshSpaceAdditive`), naive standalone delta compression ignores the leverage of the underlying base pose — a tiny rotational error at the spine or shoulder can amplify along a stretched arm.
+
+Attach `RawClip::additive_base` (`RawAdditiveBase::Pose` for a static reference pose or `RawAdditiveBase::Tracks` for a time-varying base clip), or build the delta clip directly via `compute_additive_clip(&skeleton, &base, &target, mode)`. When `additive_base` is present, `prepose-cook` evaluates the model-space shell error on the **composed** `base ⊕ additive` pose and certifies real runtime blending at both full (`1.0`) and half (`0.5`) additive weights.
+
 ## Bound tool memory
 
 `max_working_bytes` limits estimated dense storage (512 MiB by default). `max_output_bytes` limits the padded file (256 MiB). Treat `WorkingSetExceeded` and `OutputSizeExceeded` separately. Shorten or split the source to reduce dense working memory. To shrink a file, review unnecessary tracks, optional metadata and distant cosmetic budgets before relaxing contact tolerances.

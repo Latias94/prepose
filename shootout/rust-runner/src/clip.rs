@@ -13,9 +13,6 @@ pub const CASES: [Case; 4] = [
     ("crowd_128j_64f", 128, 64),
     ("mocap_agile_65j_180f", 65, 180),
 ];
-pub fn contact(j: usize) -> bool {
-    matches!(j, 7 | 8 | 11 | 12)
-}
 
 pub struct SplitMix(pub u64);
 impl SplitMix {
@@ -85,7 +82,8 @@ pub fn read_dump(path: &Path, n: usize, samples: usize) -> io::Result<Vec<Trs>> 
 }
 
 pub struct Clip {
-    pub name: &'static str,
+    pub name: String,
+    pub contacts: Vec<usize>,
     pub n: usize,
     pub frames: usize,
     pub parents: Vec<u16>,
@@ -94,6 +92,18 @@ pub struct Clip {
     pub keys: Vec<Trs>,
 }
 impl Clip {
+    pub fn timed_joint(&self) -> usize {
+        let target = 37.min(self.n / 2);
+        (0..self.n)
+            .filter(|&j| {
+                self.keys
+                    .chunks_exact(self.n)
+                    .skip(1)
+                    .any(|f| f[j].0 != self.keys[j].0)
+            })
+            .min_by_key(|&j| j.abs_diff(target))
+            .unwrap_or(target)
+    }
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let mut data = b"SCLP".to_vec();
         for x in [1, self.n as u32, self.frames as u32, 30f32.to_bits(), 0] {
@@ -113,21 +123,29 @@ impl Clip {
         }
         fs::write(dir.join(format!("{}.sclip", self.name)), data)
     }
-    pub fn load(dir: &Path, (name, n, frames): Case) -> io::Result<Self> {
-        let bytes = fs::read(dir.join(format!("{name}.sclip")))?;
+    pub fn load(path: &Path, manifest: &serde_json::Value) -> io::Result<Self> {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let bytes = fs::read(path)?;
         let mut data = bytes.as_slice();
-        assert_eq!(data.len(), 24 + n * (48 + 40 * frames));
-        for x in [
-            u32::from_le_bytes(*b"SCLP"),
-            1,
-            n as u32,
-            frames as u32,
-            30f32.to_bits(),
-            0,
-        ] {
-            assert_eq!(word(&mut data), x);
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidData, format!("Invalid sclip: {name}"));
+        if data.len() < 24
+            || word(&mut data) != u32::from_le_bytes(*b"SCLP")
+            || word(&mut data) != 1
+        {
+            return Err(invalid());
         }
-        let parents = (0..n)
+        let n = word(&mut data) as usize;
+        let frames = word(&mut data) as usize;
+        if !(1..=1024).contains(&n)
+            || !(2..=1500).contains(&frames)
+            || word(&mut data) != 30f32.to_bits()
+            || word(&mut data) != 0
+            || data.len() != n * (48 + 40 * frames)
+        {
+            return Err(invalid());
+        }
+        let parents: Vec<_> = (0..n)
             .map(|j| {
                 let p = word(&mut data);
                 assert!(if j == 0 { p == u32::MAX } else { p < j as u32 });
@@ -138,9 +156,20 @@ impl Clip {
             .map(|_| f32::from_bits(word(&mut data)))
             .collect::<Vec<_>>();
         assert!(radii.iter().all(|r| r.is_finite() && *r > 0.));
-        let rest = (0..n).map(|_| Trs::read(&mut data).unpack()).collect();
+        let rest: Vec<_> = (0..n).map(|_| Trs::read(&mut data).unpack()).collect();
         let keys = (0..n * frames).map(|_| Trs::read(&mut data)).collect();
+        let contacts = if let Some(entry) = manifest
+            .as_array()
+            .and_then(|a| a.iter().find(|e| e["clip"] == name))
+        {
+            serde_json::from_value(entry["contacts"].clone())?
+        } else if CASES.iter().any(|case| case.0 == name) {
+            vec![7, 8, 11, 12]
+        } else {
+            crate::corpus::contacts(&parents, &rest, &[])
+        };
         Ok(Self {
+            contacts,
             name,
             n,
             frames,
@@ -202,7 +231,8 @@ impl Clip {
             keys.extend(pose.into_iter().map(Trs::from));
         }
         Self {
-            name,
+            contacts: vec![7, 8, 11, 12],
+            name: name.into(),
             n,
             frames,
             parents,

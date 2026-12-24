@@ -57,7 +57,7 @@ struct Clip {
     n = read_word(in);
     frames = read_word(in);
     rate = read_float(in);
-    check(n > 0 && n <= 128 && frames >= 2 && frames <= 180 && rate == 30.f && read_word(in) == 0,
+    check(n > 0 && n <= 1024 && frames >= 2 && frames <= 1500 && rate == 30.f && read_word(in) == 0,
           "Expected clamped 30 Hz fixture");
     for (uint32_t j = 0; j < n; ++j) {
       auto p = read_word(in);
@@ -75,6 +75,24 @@ struct Clip {
         for (auto& v : trs) v = read_float(in);
     }
     check(in.peek() == EOF, "Trailing data");
+  }
+
+  uint32_t timed_joint() const {
+    const auto target = std::min(37u, n / 2);
+    uint32_t best = target;
+    int distance = int(n);
+    for (uint32_t j = 0; j < n; ++j) {
+      int delta = std::abs(int(j) - int(target));
+      if (delta >= distance) continue;
+      for (uint32_t f = 1; f < frames; ++f) {
+        if (keys[f * n + j] != keys[j]) {
+          best = j;
+          distance = delta;
+          break;
+        }
+      }
+    }
+    return best;
   }
 
   template <class Sample>
@@ -120,9 +138,11 @@ using Times = std::array<float, ops>;
 struct Schedule {
   Times sequential, random;
   int trials, cooks;
+  uint32_t target;
   uint64_t fingerprint = 0;
 
-  Schedule(const Clip& c, int count, int cook_count) : trials(count), cooks(cook_count) {
+  Schedule(const Clip& c, int count, int cook_count, uint32_t joint)
+      : trials(count), cooks(cook_count), target(joint == UINT32_MAX ? c.timed_joint() : joint) {
     uint64_t state = 0xdeadbeef;
     for (int i = 0; i < ops; ++i) {
       const auto tick = splitmix(state) % ((c.frames - 1) << 16);
@@ -167,7 +187,9 @@ struct Metrics {
   size_t bytes;
   double cook, seq, random, fk, joint = -1., blend = -1.;
   void write(std::ostream& out, const Clip& c, const Schedule& s, const char* engine) const {
-    out << std::setprecision(15) << "{\"clip\":\"" << c.name << "\",\"engine\":\"" << engine
+    out << std::setprecision(15) << "{\"clip\":" << std::quoted(c.name)
+        << ",\"joint_index\":" << (joint < 0 ? "null" : std::to_string(s.target))
+        << ",\"engine\":\"" << engine
         << "\",\"bytes\":" << bytes << ",\"cook_ms\":" << cook << ",\"rayon_ms\":null"
         << ",\"schedule\":" << s.fingerprint << ",\"sequential_ns\":" << seq
         << ",\"random_ns\":" << random << ",\"fk_ns\":" << fk << ",\"joint_ns\":";

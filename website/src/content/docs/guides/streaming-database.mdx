@@ -1,0 +1,64 @@
+---
+title: Tiered streaming database & additive base
+description: Split large animation banks into hot resident pclip anchors and cold PBCK bulk chunks, and certify additive clips over real base poses.
+---
+
+Large Motion Matching banks and open-world character libraries rarely fit every animated frame in hot RAM at once. `prepose` ships a `#![no_std]`, zero-`unsafe`, zero-allocation **cold/hot tiered streaming database (`PDB0` / `PBCK`)** alongside **base-pose-aware additive compression**.
+
+## Cold/hot tiered streaming (`PDB0` + `PBCK`)
+
+Every clip in a database keeps a compact, standalone **`pclip` v0.1** hot archive containing header, classification, constants, clip ranges and sparse anchor frames (`resident_mask`). Full-density interior segment payloads are packed into fixed-budget **`PBCK`** cold chunks (tagged `BulkTier::Medium` or `BulkTier::Cold`, 16-byte aligned, CRC32C-verified) indexed by a **`PDB0`** directory.
+
+- **Zero I/O stalls:** Even when zero cold chunks are loaded, every hot `pclip` plays immediately at deterministic lower temporal resolution (`SampleTier::HotFallback`).
+- **Bit-exact full fidelity when resident:** When the host engine streams in the required chunk(s) through `ChunkProvider` (such as `&[Option<BulkChunkView<'_>>]`), `DatabaseView::sample_pose`, `sample_pose_writer`, `sample_joint` and `sample_with_velocity` reuse the exact same 4/8-wide SIMD decode kernels (`SampleTier::FullResident`, **0 heap allocations**, **0-bit deviation across all 5 SIMD backends**).
+- **Measured hot RAM reduction:** On a 6-clip mixed rigid/scaled suite (`164,832 B` standalone), hot resident clips + `PDB0` directory drop to **`69,408 B` (57.89% hot RAM saved)** while maintaining `<= 1.0` certified error when resident and `0` allocations in both resident and evicted states.
+
+```rust
+use prepose::{
+    BulkChunkView, ClipBindingRef, ClipView, DatabaseView, LocalPose, SampleTime,
+};
+use prepose_cook::{DatabaseConfig, build_database};
+
+// 1. Offline: build hot anchor clips + PDB0 directory + fixed-budget cold chunks
+let db_report = build_database(
+    &[(&skeleton, &clip, &cook_config)],
+    &DatabaseConfig {
+        max_chunk_bytes: 64 * 1024,
+        hot_anchor_stride: 8,
+        medium_tier_fraction: 0.25,
+    },
+)?;
+
+// 2. Runtime (no_std, 0 heap allocs): mount directory and resident chunks
+let db = DatabaseView::parse(&db_report.database_header)?;
+let hot_clip = ClipView::parse(&db_report.hot_clips[0])?;
+let chunks: Vec<Option<BulkChunkView<'_>>> = db_report
+    .chunks
+    .iter()
+    .map(|c| Some(BulkChunkView::parse(&c.bytes).unwrap()))
+    .collect();
+
+let mut out = LocalPose::identity(skeleton.parents.len(), false);
+let tier = db.sample_pose(
+    0,
+    hot_clip,
+    SampleTime::new(12, 32_768),
+    ClipBindingRef::Identity {
+        joint_count: skeleton.parents.len(),
+    },
+    Some(rest_pose.as_ref()),
+    &chunks.as_slice(),
+    &mut out.as_mut(),
+)?;
+```
+
+Pass `&()` as the `ChunkProvider` (or `None` in any evicted slot) to test or execute deterministic hot-only fallback.
+
+## Base-pose-aware additive compression
+
+Compressing an additive delta clip in isolation measures error around identity rotations, ignoring the true lever arms and non-identity scales of the base pose it will actually modify at runtime.
+
+`prepose-cook` supports `RawClip::additive_base: Option<RawAdditiveBase>` (`RawAdditiveBase::Pose(Vec<Transform>)` or `RawAdditiveBase::Tracks(Vec<RawJointTrack>)`) plus the authoring helper `prepose_cook::compute_additive_clip(skeleton, &base, &target, mode)`:
+
+- Evaluates model-space FK shell error on the **composed pose** (`apply_additive_local` / `apply_additive_mesh_space`) during channel folding, frame stripping, bit-rate search and real-decode certification at both `weight = 1.0` and `weight = 0.5`.
+- On 24- and 65-joint recoil/aim-offset suites over moving bases, base-aware cooking cuts composed model-space shell error by **6.3×–6.7×** (`0.43–0.47 mm` → **`0.068–0.072 mm`**) while keeping serial and Rayon output 100% byte-identical.

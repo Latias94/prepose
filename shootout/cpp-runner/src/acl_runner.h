@@ -89,11 +89,11 @@ inline Metrics run_acl(const Clip& c, const Schedule& s, const fs::path& dir) {
   };
   m.seq = s.time(s.sequential, decode);
   m.random = s.time(s.random, decode);
-  if (c.n > 37) {
+  if (s.target < c.n) {
     m.joint = s.time(s.random, [&](float t) {
       ctx.seek(t, acl::sample_rounding_policy::none);
-      ctx.decompress_track(37, writer);
-      consume(&pose[37]);
+      ctx.decompress_track(s.target, writer);
+      consume(&pose[s.target]);
     });
   }
   std::vector<rtm::matrix3x4f> models(c.n);

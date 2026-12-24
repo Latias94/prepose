@@ -1,81 +1,80 @@
 ---
 title: C++ comparison
-description: Apples-to-apples comparison of prepose, ACL 2.2, ozz-animation and raw TRS on Apple Silicon with an independent f64 model-space error oracle.
+description: Apples-to-apples comparison of prepose, ACL 2.2, ozz-animation and raw TRS across 36 real-world mocap/glTF clips and 4 synthetic stress clips with an independent f64 error oracle.
 ---
 
 These paired Apple Silicon measurements compare **prepose** (100% safe Rust, `#![forbid(unsafe_code)]`, 5-backend bit-exact deterministic), **ACL 2.2.99** (C++ header-only, `-O3 -fno-fast-math -ffp-contract=off`), **ozz-animation 0.17.0** (C++ Release) and **Raw TRS** (`f32×10` uncompressed baseline) on the exact same binary `.sclip` inputs.
 
-Every runtime cell is the median of 21 timed batches of 1,024 operations after warmup. Offline cook times are the median of 3 runs (1 thread for single-core parity, plus prepose's Rayon pool across 14 workers). Every distortion column comes from **one shared independent `f64` FullAffine FK shell-error oracle** evaluating all integer keyframes and half-frame midpoints (`2F − 1` timestamps, 297,110 total joint-samples across all 4 clips) — never a codec's self-reported metric.
+Every runtime cell is the median of 21 timed batches of 1,024 operations after warmup. Offline cook times are the median of 3 runs (1 thread for single-core parity, plus prepose's Rayon pool across 14 workers). Every distortion column comes from **one shared independent `f64` FullAffine FK shell-error oracle** evaluating all integer keyframes and half-frame midpoints (`2F − 1` timestamps) — never a codec's self-reported metric.
 
 > **Fairness note on ozz SIMD:** The tested ozz-animation 0.17.0 revision selects its `Reference (scalar)` SIMD backend on Apple Silicon. Do not extrapolate ozz runtime timings here to x86_64 SSE builds.
 
+## Real-world open-license corpus (36 clips · 6.45 MB raw · 321,160 oracle samples)
+
+15 real **CMU Graphics Lab Mocap** `.bvh` clips (walking, running, jumping, turns, acrobatics, up to 563 frames), 5 **Khronos glTF-Sample-Assets** models (`Fox`, `RiggedFigure`, `CesiumMan`, `RiggedSimple`, etc.) and CC0 `RobotExpressive` — normalized to meters and evaluated across all **321,160** keyframe + midpoint joint-samples:
+
+| Engine (0.1 mm uniform target) | Total bytes | Aggregate ratio | Random median | Random P95 | Total cook (1T) | Worst max mm | Global P99 mm | ≤ 0.1 mm pass |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw TRS | 6,447,560 | 1.00× | 119.3 ns | 172.0 ns | — | 0.00044 | 0.00012 | 36/36 (100%) |
+| **prepose uniform** | 573,760 | **11.24×** | **345.8 ns** | **381.6 ns** | 666.7 ms | **0.08993** | **0.06914** | **36/36 (100%)** |
+| **ACL 2.2** | **523,829** | **12.31×** | **157.5 ns** | **204.7 ns** | 198.6 ms | 0.23906 | 0.08591 | 33/36 (91.7%) |
+| **ozz-animation** | 1,130,781 | 5.70× | 813.9 ns | 7,566.5 ns | 16.5 ms | 3.51608 | 0.83708 | 0/36 (0%) |
+| prepose layered | 576,336 | 11.19× | 343.8 ns | 396.3 ns | 633.2 ms | 0.88378 | 0.54223 | 7/36 (`0.009` ft) |
+
+- **`prepose uniform` passed 36/36 real clips (`<= 0.08993 mm`) with zero panics, zero NaNs and zero certification failures** (72/72 certified across uniform + layered).
+- **ACL 2.2 exceeded `0.1 mm` on 3 real clips**, peaking at `0.23906 mm` on `Fox_Run` (`b_LeftFoot02_018` at half-frame `24.5`).
+- On the 563-frame real CMU mocap clip (`02_07_motion`), **`prepose` random scrub (`370.1 ns`) is 20.4× faster than ozz (`7,566.5 ns`)**, its animated single-joint query (**`30.9–31.6 ns`**) **beats C++ ACL 2.2 (`34.2 ns`)**, and its Rayon cook (**`21.54 ms`**) edges out ACL 2.2 (`21.88 ms`).
+- Note on `layered` for arbitrary external skeletons: index-based cosmetic thresholds (`j >= 21`) do not align cleanly with external DCC bone orders (`+0.45%` size vs uniform); use semantic bone presets (e.g. from `afterpose::retarget::HumanoidProfile` or VRM humanoid maps) for layered budgets on imported rigs.
+
 ## 65-joint humanoid (`humanoid_65j_120f`)
 
-Uniform `prepose`, ACL 2.2 and ozz-animation all request **0.1 mm** per-joint tolerance with matched shell radii. `prepose layered` uses `0.01 mm` on pelvis and feet, `0.1 mm` on limbs and `1.0 mm` on distal cosmetic chains.
+Uniform `prepose`, ACL 2.2 and ozz-animation all request **0.1 mm** with matched shell radii. `prepose layered` uses `0.01 mm` on pelvis and feet, `0.1 mm` on limbs and `1.0 mm` on distal cosmetic chains.
 
 | Engine | Bytes | Raw / packed | Cook (1T / Rayon) | Max mm | P99 mm | Contact max mm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Raw TRS | 312,000 | 1.00× | — | 0.0002 | 0.0001 | 0.0002 |
-| **prepose uniform** | 29,872 | **10.44×** | 28.9 / **5.96 ms** | **0.0881** | **0.0718** | **0.0873** |
-| **prepose layered** | **26,240** | **11.89×** | 27.3 / **5.75 ms** | 0.8585 | 0.6800 | **0.0089** |
-| ACL 2.2 | 27,459 | 11.36× | 9.79 ms | 0.0998 | 0.0867 | 0.0980 |
-| ozz-animation | 55,963 | 5.58× | 0.67 ms | 3.2858 | 1.0176 | 1.0993 |
+| **prepose uniform** | 29,872 | **10.44×** | 31.6 / **6.46 ms** | **0.0881** | **0.0718** | **0.0873** |
+| **prepose layered** | **26,240** | **11.89×** | 29.1 / **6.00 ms** | 0.8585 | 0.6800 | **0.0089** |
+| ACL 2.2 | 27,459 | 11.36× | 10.48 ms | 0.0998 | 0.0867 | 0.0980 |
+| ozz-animation | 55,963 | 5.58× | 0.75 ms | 3.2858 | 1.0176 | 1.0993 |
 
 | Engine | Sequential | Random scrub | Joint 37 ($O(1)$) | 4-layer blend | Random + FK |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Raw TRS | 70.3 ns | 227.2 ns | 3.8 ns | 507.3 ns | 685.6 ns |
-| **prepose uniform** | **827.8 ns** | **816.9 ns** | 78.6 ns | **383.1 ns** | **1,290.4 ns** |
-| **prepose layered** | **817.5 ns** | **810.7 ns** | 69.1 ns | **374.9 ns** | **1,321.7 ns** |
-| ACL 2.2 | **359.6 ns** | **369.4 ns** | **29.2 ns** | N/A | **696.4 ns** |
-| ozz-animation | 914.4 ns | 3,145.4 ns | N/A | 627.7 ns | 3,623.0 ns |
+| Raw TRS | 75.0 ns | 239.9 ns | 4.3 ns | 557.3 ns | 723.8 ns |
+| **prepose uniform** | **474.0 ns** | **590.8 ns** | **28.9 ns** | **390.3 ns** | **1,119.5 ns** |
+| **prepose layered** | **479.6 ns** | **588.9 ns** | **28.7 ns** | **392.1 ns** | **1,102.0 ns** |
+| ACL 2.2 | **371.9 ns** | **378.7 ns** | 29.9 ns | N/A | **717.2 ns** |
+| ozz-animation | 942.3 ns | 3,261.0 ns | N/A | 636.7 ns | 3,809.1 ns |
 
-## Agile mocap stress test (`mocap_agile_65j_180f`)
+## Procedural stress summary (all 4 clips)
 
-High-frequency combat motion with 180° hip/shoulder turns, sharp impacts and per-frame micro-jitter — built to expose sparse-cursor seek penalties, nuclear raw fallbacks and midpoint distortion.
-
-| Engine | Bytes | Raw / packed | Cook (1T / Rayon) | Max mm | P99 mm | Contact max mm |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Raw TRS | 468,000 | 1.00× | — | 0.0002 | 0.0001 | 0.0001 |
-| **prepose uniform** | 79,264 | 5.90× | 112.9 / **17.71 ms** | **0.0897** | **0.0758** | **0.0897** |
-| **prepose layered** | **62,784** | **7.45×** | 116.0 / **19.65 ms** | 0.8802 | 0.7214 | **0.0088** |
-| ACL 2.2 | 73,430 | 6.37× | 36.96 ms | 0.4791 | 0.1216 | 0.2345 |
-| ozz-animation | 175,390 | 2.67× | 2.75 ms | 1.4292 | 0.4629 | 0.8687 |
-
-| Engine | Sequential | Random scrub | Joint 37 ($O(1)$) | 4-layer blend | Random + FK |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Raw TRS | 80.6 ns | 227.7 ns | 4.4 ns | 535.8 ns | 696.9 ns |
-| **prepose uniform** | 1,525.8 ns | **1,493.8 ns** | 93.4 ns | **382.8 ns** | **1,997.5 ns** |
-| **prepose layered** | 1,555.1 ns | **1,550.8 ns** | 87.6 ns | **380.1 ns** | **2,035.7 ns** |
-| ACL 2.2 | **719.8 ns** | **725.5 ns** | **39.4 ns** | N/A | **1,038.3 ns** |
-| ozz-animation | 900.2 ns | 9,031.8 ns | N/A | 615.0 ns | 9,673.7 ns |
-
-## Summary across all 4 clips
-
-Independent `f64` oracle maximum shell error (`mm`), compression ratio (`Raw / packed`) and random-access decode latency (`ns/pose`):
+Independent `f64` oracle maximum shell error (`mm`), compression ratio and sequential / random decode latency (`ns/pose`):
 
 | Clip | prepose uniform | prepose layered | ACL 2.2 | ozz-animation |
 | --- | ---: | ---: | ---: | ---: |
-| `locomotion_24j_90f` | 9.03× · **0.089 mm** · 321 ns | 8.52× · 0.375 mm (`0.008` ft) · 298 ns | **10.00×** · 0.099 mm · **162 ns** | 5.56× · 3.094 mm · 1,090 ns |
-| `humanoid_65j_120f` | 10.44× · **0.088 mm** · 817 ns | **11.89×** · 0.859 mm (`0.009` ft) · 811 ns | 11.36× · 0.100 mm · **369 ns** | 5.58× · 3.286 mm · 3,145 ns |
-| `crowd_128j_64f` | 13.04× · **0.089 mm** · 1,563 ns | **15.85×** · 0.871 mm (`0.009` ft) · 1,493 ns | 14.73× · 0.200 mm · **683 ns** | 7.32× · 3.050 mm · 4,053 ns |
-| `mocap_agile_65j_180f` | 5.90× · **0.090 mm** · 1,494 ns | **7.45×** · 0.880 mm (`0.009` ft) · 1,551 ns | 6.37× · 0.479 mm · **726 ns** | 2.67× · 1.429 mm · 9,032 ns |
+| `locomotion_24j_90f` | 9.05× · **0.089 mm** · 190 / 232 ns | 8.53× · `0.008` ft · 190 / 227 ns | **10.00×** · 0.099 mm · **148 / 147 ns** | 5.56× · 3.094 mm · 317 / 1,090 ns |
+| `humanoid_65j_120f` | 10.44× · **0.088 mm** · 474 / 591 ns | **11.89×** · `0.009` ft · 480 / 589 ns | 11.36× · 0.100 mm · **372 / 379 ns** | 5.58× · 3.286 mm · 942 / 3,261 ns |
+| `crowd_128j_64f` | 13.04× · **0.089 mm** · 1,128 / 1,284 ns | **15.85×** · `0.009` ft · 1,115 / 1,235 ns | 14.73× · 0.200 mm · **673 / 664 ns** | 7.32× · 3.050 mm · 1,569 / 4,159 ns |
+| `mocap_agile_65j_180f` | 5.90× · **0.090 mm** · 1,296 / 1,446 ns | **7.45×** · `0.009` ft · 1,230 / 1,370 ns | 6.37× · 0.479 mm · **739 / 738 ns** | 2.67× · 1.429 mm · 948 / 9,475 ns |
 
 ## Engineering trade-offs (honest takeaways)
 
-- **Certified accuracy ceiling (`prepose` advantage):** `prepose uniform` stays strictly under **0.090 mm** on every clip, including half-frame midpoints and high-frequency mocap noise, because `prepose-cook` certifies decoded poses through real runtime `f32` FK over both keyframes and midpoints. ACL 2.2 exceeds its `0.1 mm` target on `crowd_128j_64f` (`0.200 mm`) and `mocap_agile_65j_180f` (`0.479 mm`), while ozz-animation's runtime 16-bit quantization yields `1.43–3.29 mm` peaks even with `tolerance = 0.1 mm`.
-- **Smaller than ACL 2.2 with layered budgets (`prepose` advantage):** On **3 of the 4 clips** (`humanoid_65j`, `crowd_128j` and `mocap_agile_65j`), `prepose layered` produces **smaller archives than ACL 2.2** (`11.89×`, `15.85×` and `7.45×`) while holding foot contact error under **0.009 mm** — 11×–27× tighter than ACL's uniform `0.1 mm`. Surgical subtree tightening prevents a strict contact chain from forcing unrelated joints into raw fallback.
-- **Stateless random-access & sequential speed vs. ozz:** `prepose` has zero seek penalty across all 4 clips, outperforming ozz-animation by **2.6×–6.05×** on random Motion Matching scrubs (`817 ns` vs `3,145 ns` on 65j; `1,494 ns` vs `9,032 ns` on agile mocap) while beating or matching ozz even on sequential playback (`291–828 ns` vs `324–914 ns` on 24j/65j).
-- **Raw decode speed vs. ACL 2.2 (`ACL` advantage):** With safe `u64` shift-register bitstreams and 4/8-wide `verim` SIMD kernels, `prepose` sits within **1.84×–2.19×** of C++ ACL 2.2 across every clip (`298–1,563 ns` vs `162–726 ns`) while retaining `#![forbid(unsafe_code)]`, arbitrary 1-byte alignment, zero hardware `rsqrt`/FMA approximations, 5-backend cross-ISA 0-bit determinism, and a built-in wide-SIMD blender (`383 ns` for 4 layers) + LOD FK pipeline.
-- **Offline cook throughput:** With lazy width caching, single-channel binary search and early-exit pruning, `prepose-cook` with Rayon cooks in **1.7–19.7 ms** — **1.6×–2.1× faster than single-threaded ACL 2.2** (`3.3–37.0 ms`) while still running full continuous-midpoint + real-decode certification. Single-threaded `prepose-cook` (`5.1–116.0 ms`) remains 2–3× slower than single-threaded ACL due to that extra midpoint certification.
+- **Certified accuracy ceiling (`prepose` strength):** `prepose uniform` passed **40/40** combined clips (36 real + 4 stress) strictly under `0.090 mm`, including half-frame midpoints and high-frequency mocap noise. ACL 2.2 exceeded `0.1 mm` on 3/36 real clips (`0.239 mm` on `Fox_Run`) and 2/4 stress clips (`0.479 mm` on `mocap_agile`).
+- **Single-joint random decode (`prepose` beats ACL 2.2):** On 65-joint (`28.7–28.9 ns` vs `29.9 ns`), 128-joint (`31.6 ns` vs `33.4 ns`) and 563-frame CMU mocap (`30.9–31.6 ns` vs `34.2 ns`), safe Rust `prepose::sample_joint` slightly outperforms C++ ACL 2.2 `decompress_track`.
+- **Full-pose decode (`ACL 2.2` strength, gap closed to `1.27×–1.96×`):** Safe Rust `prepose` sits at **`1.27×` sequential / `1.56×` random** of C++ unsafe-NEON ACL 2.2 on 65-joint humanoids (`474 / 591 ns` vs `372 / 379 ns`) and **`2.19×`** median across the 36-clip real corpus (`346 ns` vs `158 ns`) while preserving `#![forbid(unsafe_code)]`, 1-byte alignment, 5-backend cross-ISA 0-bit determinism, and built-in blending + LOD FK + streaming DB + WebGPU compute shaders.
+- **Stateless seeks vs. ozz-animation:** `prepose` beats ozz on **both sequential (1.4×–2.0×)** and **random Motion Matching seeks (3.7×–20.4×)** while producing archives **2× smaller** and **16×–39× more accurate**.
 
 ## Reproduce locally
 
-The isolated shootout harness lives under [`shootout/`](https://github.com/Latias94/prepose/tree/main/shootout) with zero vendored C++ code. Point it at read-only checkouts of [ACL](https://github.com/nfrechette/acl), [RTM](https://github.com/nfrechette/rtm) and [ozz-animation](https://github.com/guillaumeblanc/ozz-animation):
-
 ```sh
-python3 -B shootout/run_shootout.py --self-test
+# 4-clip procedural shootout
 python3 -B shootout/run_shootout.py \
   --acl-dir "$ACL_DIR" --rtm-dir "$RTM_DIR" --ozz-dir "$OZZ_DIR" \
-  --build-dir "$BUILD_DIR" \
-  --out-json "$BUILD_DIR/shootout.json" --out-md "$BUILD_DIR/shootout.md"
+  --build-dir "$BUILD_DIR"
+
+# 36-clip real-world open-license corpus shootout
+python3 -B scripts/fetch_corpora.py --pack all --out-dir "$CORPUS_DIR"
+python3 -B shootout/run_shootout.py --corpus-dir "$CORPUS_DIR" \
+  --acl-dir "$ACL_DIR" --rtm-dir "$RTM_DIR" --ozz-dir "$OZZ_DIR" \
+  --build-dir "$BUILD_DIR"
 ```

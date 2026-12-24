@@ -85,7 +85,7 @@ fn ranges(tracks: &[Track], segments: &[Block], base: usize, out: &mut Vec<u32>)
         out.extend(tr.ranges[..n].iter().map(|x| x.extent.to_bits()));
     }
 }
-fn write_bits(out: &mut [u32], offset: usize, width: usize, value: u32) {
+pub(crate) fn write_bits(out: &mut [u32], offset: usize, width: usize, value: u32) {
     let word = offset / 32;
     let shift = offset % 32;
     out[word] |= value << shift;

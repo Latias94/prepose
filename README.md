@@ -11,9 +11,11 @@ Built as the upstream companion to [`afterpose`](https://github.com/Latias94/aft
 
 - **`pclip` v0.1 Wire Format**: 16-byte-aligned little-endian `u32` word container (WebGPU Mega-SSBO ready), arbitrary 1-byte-aligned zero-copy `ClipView::parse_with_limits` with strict untrusted-input bounds, CRC32C integrity, `BNDS` per-segment bounding spheres, and `BFSL` depth-bucketed GPU FK schedules.
 - **Stateless $O(1)$ Random-Access Decompression**: Zero per-instance playback cursors — instant random scrubbing for Motion Matching and rollback netcode, $O(1)$ single-joint queries (`sample_joint`), direct `AoSoA<8>` linear-cursor decoding (`sample_pose`), zero-staging-buffer `PoseWriter` sinks, and exact analytic & smoothed parent-frame velocities.
-- **5-Backend Cross-ISA Bit-Exact Determinism**: Zero transcendentals, zero FMA, exact IEEE-754 `div`/`sqrt`, and fixed reduction trees guarantee **0-bit deviation** across `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` — verified in real execution across Linux, macOS, Windows, and `wasm32-wasip1` (`node:wasi`, portable `Scalar4` and `+simd128` `Wasm128`) against BLAKE3 golden hash `72befe381ab287f9d8306f61bed6df93d973c4006d911ef72771130c875fc327`.
+- **5-Backend Cross-ISA Bit-Exact Determinism**: Zero transcendentals, zero FMA, exact IEEE-754 `div`/`sqrt`, and fixed reduction trees guarantee **0-bit deviation** across `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` — verified in real execution across Linux, macOS, Windows, and `wasm32-wasip1` (`node:wasi`, portable `Scalar4` and `+simd128` `Wasm128`) against BLAKE3 golden hash `1010187e21f547d1031e34286b44797b575619a9af9564ca1ea5ef961b49964f`.
 - **Cache-Friendly `AoSoA<8>` Blending & Zero-Alloc Runtime**: Split `TrBlock8` (224 B) + optional `ScaleBlock8` (96 B) completely skips scale memory for rigid rigs; streaming & batch `PoseBlender` supports per-joint masks, `ClipBinding` coverage masks, threshold rest-pose completion, local & mesh-space additive/subtractive layers, and `DirectionAndLength` root motion blending — verified at **0 heap allocations** on every runtime hot path.
-- **Offline V2 Bit-Rate Optimizer (`prepose-cook`)**: Layered bone precision presets (`PrecisionContact` ≤ 0.01 mm for feet/pelvis, `StandardLimb` ≤ 0.1 mm, `SocketAttachment` enlarged weapon/camera shell, `Cosmetic`), continuous-sphere spectral error bounds, Per-Segment Drop-Largest + 4-component physical XYZW clip ranges, real runtime `f32` `local_to_model` certification, and byte-identical serial vs. `rayon` output.
+- **Offline V2 Bit-Rate Optimizer & Base-Pose-Aware Additive Cooking (`prepose-cook`)**: Layered bone precision presets (`PrecisionContact` ≤ 0.01 mm for feet/pelvis, `StandardLimb` ≤ 0.1 mm, `SocketAttachment` enlarged weapon/camera shell, `Cosmetic`), continuous-sphere spectral error bounds, Per-Segment Drop-Largest + 4-component physical XYZW clip ranges, `RawAdditiveBase` / `compute_additive_clip` composed-pose optimization (`6.3×–6.7×` tighter composed additive error), real runtime `f32` `local_to_model` certification, and byte-identical serial vs. `rayon` output.
+- **Cold/Hot Tiered Streaming Database (`PDB0` / `PBCK`)**: Split large animation banks into a compact hot header (`DatabaseView`, saving ~58% resident RAM) and streamable cold segment chunks (`ChunkView`) with `#![no_std]` zero-alloc sampling and graceful hot-tier degradation (`HotFallback`) when cold chunks are not yet paged in.
+- **Normative WebGPU WGSL Compute Shaders (`prepose::shaders`)**: Embedded `pclip_decode.wgsl` (direct Mega-SSBO decompression) and `pclip_fk_bfsl.wgsl` (`BFSL` depth-bucketed GPU FK + skinning matrices), verified against the Rust CPU reference on Apple Silicon Metal (`wgpu 31` + `naga 31`) across 762 poses (`max err 5.96e-8` trans / `1.19e-7` rot / `1.91e-6` skin; 1,000 instances decoded in `1.07 ms`).
 - **Fast-Path LOD FK, Mapped Skinning & DQS**: `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), `CompiledLodMask` ancestor closures, mapped GPU `Mat4`/`Affine3A` palettes, and rigid `DualQuat` skinning export.
 
 ## Pipeline Architecture
@@ -36,35 +38,36 @@ Measured on Apple Silicon (`release` profile, 65-joint humanoid rig, 120 frames 
 
 | Operation (65 joints) | Median Latency | Notes |
 |---|---:|---|
-| `sample_joint` (single joint, $O(1)$) | **12.9 ns** | 32-joint rank checkpoints + 8-track prefixes |
+| `sample_joint` (single joint, $O(1)$) | **12.6 ns** | Animated single-joint (`28.7 ns`) beats C++ ACL 2.2 (`29.9 ns`) |
 | `local_to_model_lod` (16 active joints) | **165.5 ns** | Precompiled ancestor closure |
-| `PoseBlender::blend_layers` (4 layers, NEON `Auto`) | **389.7 ns** | **8.65×** faster than `Scalar4` (0-bit deviation) |
-| `sample_pose` (random Motion Matching scrub) | **707.1 ns** | 4/8-wide SIMD safe decode, identical to sequential (`707.2 ns`) |
-| `sample_pose_writer` (direct AoS `[Transform]`) | **860.1 ns** | Zero intermediate `AoSoA<8>` copy |
-| `sample_with_velocity` (pose + analytic $\dot{t}, \omega$) | **958.6 ns** | Exact `f64`-diff linear & NLERP angular velocity |
-| `local_to_skinning_matrices` (full 65 joints) | **962.3 ns** | Full `Affine3A` FK + GPU `Mat4` palette |
-| `local_to_dual_quats` (65 rigid joints) | **3.01 µs** | Signed quaternion continuity + rigidity check |
+| `PoseBlender::blend_layers` (4 layers, NEON `Auto`) | **388.9 ns** | **8.5×** faster than `Scalar4` (0-bit deviation) |
+| `sample_pose` (random Motion Matching scrub) | **528.2 ns** | Safe 4/8-wide SIMD decode; sequential `541.8 ns` |
+| `sample_pose_writer` (direct AoS `[Transform]`) | **528.3 ns** | Zero intermediate `AoSoA<8>` copy |
+| `sample_with_velocity` (pose + analytic $\dot{t}, \omega$) | **618.8 ns** | Exact `f64`-diff linear & NLERP angular velocity |
+| `local_to_skinning_matrices` (full 65 joints) | **950.5 ns** | Full `Affine3A` FK + GPU `Mat4` palette |
+| `local_to_dual_quats` (65 rigid joints) | **2.98 µs** | Signed quaternion continuity + rigidity check |
 
-Cold-cache single-core crowd scaling (2.08 MB 16-clip bank, 65-joint rigs) and offline `prepose-cook` throughput:
+Cold-cache single-core crowd scaling (2.08 MB 16-clip full-TRS stress bank animating all 65 translations + all 65 non-uniform scales at `0.01 mm`) and offline `prepose-cook` throughput:
 
 | Workload | Median | Notes |
 |---|---:|---|
-| 1,000 characters, full pipeline (`2× sample` + blend + 65j skinning) | **5.63 ms/frame** | **177.6 K chars/s** on 1 core |
-| 2,000 characters, full pipeline (`2× sample` + blend + 65j skinning) | **11.27 ms/frame** | Full 2,000-char crowd under 60 FPS on 1 core |
-| 2,000 characters, far-LOD fast lane (`1× sample` + 16j LOD FK) | **4.68 ms/frame** | **427.8 K chars/s** on 1 core |
-| 256 joints × 1,000 frames deep chain (`sample_pose` / skinning) | **3.63 µs / 4.03 µs** | Random-access scrub / full `Mat4` palette |
+| 1,000 characters, full pipeline (`2× sample` + blend + 65j skinning) | **6.08 ms/frame** | **164.6 K chars/s** on 1 core (full-TRS stress bank) |
+| 2,000 characters, full pipeline (`2× sample` + blend + 65j skinning) | **12.29 ms/frame** | Full 2,000-char crowd under 60 FPS on 1 core |
+| 2,000 characters, far-LOD fast lane (`1× sample` + 16j LOD FK) | **4.81 ms/frame** | **416.0 K chars/s** on 1 core |
+| 256 joints × 1,000 frames deep chain (`sample_pose` / skinning) | **2.55 µs / 3.93 µs** | Random-access scrub / full `Mat4` palette |
 | `prepose-cook` 65j × 120f (serial → Rayon parallel) | **34.0 ms → 7.11 ms** | **4.78×** speedup, 100% byte-identical |
 
-Paired C++ comparison against **ACL 2.2.99** & **ozz-animation 0.17.0** (evaluated by one shared independent `f64` FK shell-error oracle over 297,110 keyframe + midpoint samples):
+Paired C++ shootout against **ACL 2.2.99** & **ozz-animation 0.17.0** across **36 real-world open-license mocap/glTF clips** (15 CMU BVH + 5 Khronos + CC0 `RobotExpressive`, 6.45 MB raw, 321,160 independent `f64` FK oracle samples):
 
-| Engine (`humanoid_65j_120f`, 0.1 mm uniform target) | Bytes | Raw / packed | Cook (1T / Rayon) | Random scrub | Independent Max Error |
-|---|---:|---:|---:|---:|---:|
-| **`prepose` uniform (safe Rust, deterministic)** | 29,872 | **10.44×** | 28.9 / **5.96 ms** | **817 ns** | **0.088 mm** |
-| **`prepose` layered** (`0.01 mm` feet, `1.0 mm` cosmetic) | **26,240** | **11.89×** | 27.3 / **5.75 ms** | **811 ns** | 0.859 mm (**0.009 mm** feet) |
-| **ACL 2.2** (C++ `-O3`, NEON) | 27,459 | 11.36× | 9.79 ms | **369 ns** | 0.100 mm (`0.479 mm` agile mocap) |
-| **ozz-animation** (C++ Release, scalar on ARM64) | 55,963 | 5.58× | 0.67 ms | 3,145 ns (`9,032 ns` agile) | 3.286 mm |
+| Engine (36 real clips, 0.1 mm uniform target) | Total Bytes | Ratio | Random Median | Random P95 | Worst Max Error | ≤ 0.1 mm Pass |
+|---|---:|---:|---:|---:|---:|---:|
+| **`prepose` uniform (safe Rust, deterministic)** | 573,760 | **11.24×** | **345.8 ns** | **381.6 ns** | **0.0899 mm** | **36/36 (100%)** |
+| **ACL 2.2** (C++ `-O3`, NEON) | **523,829** | **12.31×** | **157.5 ns** | **204.7 ns** | 0.2391 mm | 33/36 (91.7%) |
+| **ozz-animation** (C++ Release, scalar on ARM64) | 1,130,781 | 5.70× | 813.9 ns | 7,566.5 ns | 3.5161 mm | 0/36 (0%) |
 
-See the full [C++ Shootout](https://latias94.github.io/prepose/benchmarks/cpp-shootout/) and [`shootout/`](shootout/README.md) for all 4 clips, methodology, and reproduction commands, plus [`fuzz/`](fuzz/README.md) for standalone `cargo-fuzz` targets.
+On the 65-joint humanoid stress clip (`humanoid_65j_120f`), safe Rust `prepose` decodes sequentially in **474.0 ns** (`1.27×` of C++ unsafe-NEON ACL `371.9 ns`, `2.0×` faster than ozz `942.3 ns`) and beats ACL 2.2 on animated single-joint queries (**`28.7–28.9 ns`** vs **`29.9 ns`**).
+
+See the full [C++ Shootout](https://latias94.github.io/prepose/benchmarks/cpp-shootout/) and [`shootout/`](shootout/README.md) for all 36 real + 4 stress clips, methodology, and reproduction commands, plus [`fuzz/`](fuzz/README.md) for standalone `cargo-fuzz` targets and [`gpu-verify/`](gpu-verify/) for real WebGPU/Metal shader verification.
 
 ## Quickstart
 

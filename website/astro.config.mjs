@@ -43,6 +43,8 @@ export default defineConfig({
             'guides/cooking-and-precision',
             'guides/blending-and-bindings',
             'guides/root-motion-and-scalars',
+            'guides/streaming-database',
+            'guides/webgpu-compute',
             'guides/afterpose-integration',
           ],
         },

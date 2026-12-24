@@ -26,7 +26,7 @@ Enter once per simulation tick on each participating thread. Keep the guard aliv
 The [integration parity test](https://github.com/Latias94/prepose/blob/main/crates/prepose-bench/tests/integration/parity.rs) uses 65 joints, 64 frames and seed `0x5EED_C0DE`. Its BLAKE3 digest includes the cooked bytes and runtime outputs.
 
 ```text
-72befe381ab287f9d8306f61bed6df93d973c4006d911ef72771130c875fc327
+1010187e21f547d1031e34286b44797b575619a9af9564ca1ea5ef961b49964f
 ```
 
 The [sandbox](../../sandbox/) hashes its own live rig with `Scalar4` and `Auto`. A portable WASM build can resolve both to Scalar4. Enable `+simd128` at compile time to compare distinct WASM backends. Changing the procedural rig or cook settings can change that digest.

@@ -148,6 +148,85 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
     let t0 = SampleTime::new(17, 24_576);
     let t1 = SampleTime::new(53, 49_152);
 
+    // Keep this in the same test as the other gates. The counting allocator
+    // is process-wide, so concurrent test setup would contaminate the count.
+    let bank = prepose_cook::build_database(
+        &[(
+            &scaled_fixture.skeleton,
+            &scaled_fixture.clip,
+            &scaled_fixture.config,
+        )],
+        &Default::default(),
+    )
+    .unwrap();
+    let hot = ClipView::parse(&bank.hot_clips[0]).unwrap();
+    let db = assert_zero_alloc("PDB0 parse", || {
+        prepose::DatabaseView::parse(&bank.database_header).unwrap()
+    });
+    let pages: Vec<_> = bank
+        .chunks
+        .iter()
+        .map(|page| {
+            Some(assert_zero_alloc("PBCK parse", || {
+                prepose::BulkChunkView::parse(&page.bytes).unwrap()
+            }))
+        })
+        .collect();
+    for (provider, tier) in [
+        (pages.as_slice(), prepose::SampleTier::FullResident),
+        (&[][..], prepose::SampleTier::HotFallback),
+    ] {
+        assert_zero_alloc("database pose, writer, joint and velocity", || {
+            let binding = ClipBindingRef::Identity { joint_count: 65 };
+            let rest = Some(rest_pose.as_ref());
+            assert_eq!(
+                db.sample_pose(0, hot, t0, binding, rest, provider, &mut pose_a.as_mut())
+                    .unwrap(),
+                tier
+            );
+            assert_eq!(
+                db.sample_pose_writer(
+                    0,
+                    hot,
+                    t0,
+                    binding,
+                    rest,
+                    provider,
+                    &mut SliceWriter(&mut aos_out)
+                )
+                .unwrap(),
+                tier
+            );
+            assert_eq!(
+                db.sample_joint(
+                    0,
+                    hot,
+                    t0,
+                    32,
+                    Some(scaled_fixture.skeleton.rest_pose[32]),
+                    provider
+                )
+                .unwrap()
+                .1,
+                tier
+            );
+            assert_eq!(
+                db.sample_with_velocity(
+                    0,
+                    hot,
+                    t0,
+                    binding,
+                    rest,
+                    provider,
+                    &mut pose_b.as_mut(),
+                    vel_out.as_mut_slice()
+                )
+                .unwrap(),
+                tier
+            );
+        });
+    }
+
     assert_zero_alloc("ClipView::parse", || ClipView::parse(&bytes).unwrap());
 
     let clip = ClipView::parse(&bytes).unwrap();

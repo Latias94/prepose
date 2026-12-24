@@ -3,6 +3,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod additive;
+pub mod database;
 mod error_metric;
 mod input;
 mod metadata;
@@ -13,6 +14,7 @@ mod quantize;
 mod verify;
 
 pub use additive::compute_additive_clip;
+pub use database::{BulkChunkBlob, DatabaseConfig, DatabaseReport, build_database};
 pub use glam::{Quat, Vec3};
 pub use input::*;
 pub use prepose;

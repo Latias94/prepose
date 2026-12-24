@@ -42,7 +42,7 @@ impl Frame {
     }
     #[inline(always)]
     fn bits(self, clip: &ClipView<'_>, bit: u32, width: u32) -> u32 {
-        let bits = BitCursor::new(clip, self, bit).take(width);
+        let bits = BitCursor::new(clip.bytes, self, bit).take(width);
         bits as u32 & (u32::MAX >> (32 - width))
     }
     #[inline(always)]
@@ -78,7 +78,11 @@ impl Frame {
 }
 
 #[derive(Clone, Copy)]
-struct Interval {
+pub(crate) struct Interval<'a> {
+    // Classification, constants and clip ranges always belong to the hot clip.
+    // The two segment payloads can live in independent immutable buffers.
+    bytes: [&'a [u8]; 2],
+    mode: SimdMode,
     left: Frame,
     right: Frame,
     alpha: f32,
@@ -97,13 +101,12 @@ struct BitCursor<'a> {
 
 impl<'a> BitCursor<'a> {
     #[inline]
-    fn new(clip: &ClipView<'a>, frame: Frame, offset: u32) -> Self {
+    fn new(bytes: &'a [u8], frame: Frame, offset: u32) -> Self {
         let base = frame.desc.animated_words_offset as usize * 4;
         let start = frame.start + offset;
         let end = frame.start + frame.desc.bits_per_frame;
         Self {
-            bytes: &clip.bytes
-                [base + (start / 32) as usize * 4..base + end.div_ceil(32) as usize * 4],
+            bytes: &bytes[base + (start / 32) as usize * 4..base + end.div_ceil(32) as usize * 4],
             bit: start & 31,
         }
     }
@@ -280,16 +283,16 @@ struct Segment<'a> {
     slots: &'a [u8],
 }
 impl<'a> Segment<'a> {
-    fn new(clip: &ClipView<'a>, frame: Frame, first: usize, count: usize, k: usize) -> Self {
+    fn new(bytes: &'a [u8], frame: Frame, first: usize, count: usize, k: usize) -> Self {
         let d = frame.desc;
         let p = d.format_words_offset as usize * 4 + first;
         let r = d.range_words_offset as usize * 4 + 6 * first;
         Self {
-            formats: &clip.bytes[p..p + count],
+            formats: &bytes[p..p + count],
             slots: if d.range_words_offset == 0 {
                 &[]
             } else {
-                &clip.bytes[r..r + 2 * k * count]
+                &bytes[r..r + 2 * k * count]
             },
         }
     }
@@ -319,7 +322,7 @@ struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
-    fn new(clip: &ClipView<'a>, interval: Interval, channel: usize) -> Self {
+    fn new(clip: &ClipView<'a>, interval: Interval<'a>, channel: usize) -> Self {
         let h = &clip.header;
         let n = h.joint_count as usize;
         let cw = n.div_ceil(16) * 4;
@@ -335,31 +338,31 @@ impl<'a> Stream<'a> {
         let (first, prefix, range) = layout(clip, channel);
         let c = clip.transform_channels()[channel];
         let k = c.components;
-        let left = Segment::new(clip, interval.left, first, c.count, k);
+        let left = Segment::new(interval.bytes[0], interval.left, first, c.count, k);
         let right = if interval.same {
             left
         } else {
-            Segment::new(clip, interval.right, first, c.count, k)
+            Segment::new(interval.bytes[1], interval.right, first, c.count, k)
         };
-        let offset = |frame: Frame| {
+        let offset = |bytes, frame: Frame| {
             if c.count == 0 || prefix == 0 {
                 0
             } else {
-                clip.word(frame.desc.prefix_words_offset as usize + prefix)
+                word(bytes, frame.desc.prefix_words_offset as usize + prefix)
             }
         };
-        let start = offset(interval.left);
-        let a = BitCursor::new(clip, interval.left, start);
+        let start = offset(interval.bytes[0], interval.left);
+        let a = BitCursor::new(interval.bytes[0], interval.left, start);
         let b = if interval.dt == 0.0 {
             a
         } else {
             BitCursor::new(
-                clip,
+                interval.bytes[1],
                 interval.right,
                 if interval.same {
                     start
                 } else {
-                    offset(interval.right)
+                    offset(interval.bytes[1], interval.right)
                 },
             )
         };
@@ -823,11 +826,11 @@ struct Decoder<'a> {
     rotations: Stream<'a>,
     translations: Option<Stream<'a>>,
     scales: Option<Stream<'a>>,
-    interval: Interval,
+    interval: Interval<'a>,
 }
 
 impl<'a> Decoder<'a> {
-    fn new(clip: &ClipView<'a>, interval: Interval) -> Self {
+    fn new(clip: &ClipView<'a>, interval: Interval<'a>) -> Self {
         let h = &clip.header;
         Self {
             rotations: Stream::new(clip, interval, 0),
@@ -967,9 +970,29 @@ impl Stream<'_> {
     }
 }
 
+impl<'a> Interval<'a> {
+    pub(crate) fn from_segments(
+        header: &ClipHeader,
+        pair: crate::ResolvedSamplePair,
+        left: (&'a [u8], SegmentDesc),
+        right: (&'a [u8], SegmentDesc),
+        mode: SimdMode,
+    ) -> Self {
+        Self {
+            bytes: [left.0, right.0],
+            mode,
+            left: Frame::new(left.1, pair.rank0),
+            right: Frame::new(right.1, pair.rank1),
+            same: pair.seg0 == pair.seg1,
+            alpha: pair.alpha,
+            dt: (f64::from(pair.frame_span) / header.sample_rate_f64()) as f32,
+        }
+    }
+}
+
 impl ClipView<'_> {
     #[inline]
-    fn interval(&self, time: SampleTime) -> Result<Interval, SampleError> {
+    fn interval(&self, time: SampleTime) -> Result<Interval<'_>, SampleError> {
         let h = &self.header;
         let local = time.frame & (h.segment_capacity() - 1);
         // In a dense segment physical rank equals the logical frame. Leave
@@ -980,6 +1003,8 @@ impl ClipView<'_> {
         {
             let d = self.read_desc(self.sections[3].offset_words, time.frame >> h.segment_shift);
             return Ok(Interval {
+                bytes: [self.bytes; 2],
+                mode: SimdMode::Auto,
                 left: Frame::new(d, local),
                 right: Frame::new(d, local + 1),
                 same: true,
@@ -990,7 +1015,7 @@ impl ClipView<'_> {
         self.resolve_interval(time)
     }
 
-    fn resolve_interval(&self, time: SampleTime) -> Result<Interval, SampleError> {
+    fn resolve_interval(&self, time: SampleTime) -> Result<Interval<'_>, SampleError> {
         let segment = |s| self.read_desc(self.sections[3].offset_words, s);
         // Resolve only needs the resident mask. Reuse its descriptor for the
         // left endpoint instead of decoding the directory entry twice.
@@ -1008,48 +1033,47 @@ impl ClipView<'_> {
             Some((s, desc)) if s == pair.seg0 => desc,
             _ => segment(pair.seg0),
         };
-        let left = Frame::new(desc, pair.rank0);
-        let right = Frame::new(
-            if pair.seg0 == pair.seg1 {
-                left.desc
-            } else {
-                segment(pair.seg1)
-            },
-            pair.rank1,
-        );
-        Ok(Interval {
-            left,
-            right,
-            same: pair.seg0 == pair.seg1,
-            alpha: pair.alpha,
-            dt: (f64::from(pair.frame_span) / self.header.sample_rate_f64()) as f32,
-        })
+        let right = if pair.seg0 == pair.seg1 {
+            desc
+        } else {
+            segment(pair.seg1)
+        };
+        Ok(Interval::from_segments(
+            &self.header,
+            pair,
+            (self.bytes, desc),
+            (self.bytes, right),
+            SimdMode::Auto,
+        ))
     }
     // Random access starts at the nearest eight-track bit prefix. Only animated
     // channels need a layout, and only segment seams need a second prefix walk.
     #[inline(always)]
     fn locate_track(
-        &self,
+        bytes: &[u8],
         frame: Frame,
         rank: usize,
         first: usize,
         prefix: usize,
         k: usize,
     ) -> (Encoding<'_>, u32) {
-        let mut bit = self.word(frame.desc.prefix_words_offset as usize + prefix + rank / 8);
+        let mut bit = word(
+            bytes,
+            frame.desc.prefix_words_offset as usize + prefix + rank / 8,
+        );
         let start = frame.desc.format_words_offset as usize * 4 + first;
-        for &format in &self.bytes[start + (rank & !7)..start + rank] {
+        for &format in &bytes[start + (rank & !7)..start + rank] {
             bit += track_bits(format, k);
         }
         let r = frame.desc.range_words_offset as usize * 4 + 6 * first + 2 * k * rank;
         let slot = if frame.desc.range_words_offset == 0 {
             &[][..]
         } else {
-            &self.bytes[r..r + 2 * k]
+            &bytes[r..r + 2 * k]
         };
         (
             Encoding {
-                format: self.bytes[start + rank],
+                format: bytes[start + rank],
                 slot,
             },
             bit,
@@ -1061,12 +1085,13 @@ impl ClipView<'_> {
     #[inline(always)]
     fn joint_rotation(&self, interval: Interval, info: TrackInfo) -> Quat {
         if interval.same && !info.step && interval.alpha != 0.0 {
-            let (enc, bit) = self.locate_track(interval.left, info.rank, 0, 0, 3);
+            let (enc, bit) =
+                Self::locate_track(interval.bytes[0], interval.left, info.rank, 0, 0, 3);
             if enc.width() <= WIDTH_MAX_QUANT {
                 let offset = self.sections[2].offset_words as usize * 4 + info.rank * 32;
                 let mut cursors = [
-                    BitCursor::new(self, interval.left, bit),
-                    BitCursor::new(self, interval.right, bit),
+                    BitCursor::new(interval.bytes[0], interval.left, bit),
+                    BitCursor::new(interval.bytes[1], interval.right, bit),
                 ];
                 let kept = enc.values(&mut cursors, &self.bytes[offset..offset + 32], 3, true);
                 let reconstruct =
@@ -1092,18 +1117,19 @@ impl ClipView<'_> {
             3
         };
         let rank = info.rank;
-        let locate = |frame| self.locate_track(frame, rank, first, prefix, k);
-        let (a, i) = locate(interval.left);
+        let locate =
+            |i: usize, frame| Self::locate_track(interval.bytes[i], frame, rank, first, prefix, k);
+        let (a, i) = locate(0, interval.left);
         let (b, j) = if interval.same || info.step {
             (a, i)
         } else {
-            locate(interval.right)
+            locate(1, interval.right)
         };
-        let left = BitCursor::new(self, interval.left, i);
+        let left = BitCursor::new(interval.bytes[0], interval.left, i);
         let right = if info.step || interval.dt == 0.0 {
             left
         } else {
-            BitCursor::new(self, interval.right, j)
+            BitCursor::new(interval.bytes[1], interval.right, j)
         };
         let range = base + rank * 8 * (k + usize::from(channel == 0));
         Pair::read(
@@ -1118,9 +1144,9 @@ impl ClipView<'_> {
     }
 
     #[inline]
-    fn decode_joint(
+    pub(crate) fn decode_joint<'a>(
         &self,
-        interval: impl FnOnce() -> Result<Interval, SampleError>,
+        interval: impl FnOnce() -> Result<Interval<'a>, SampleError>,
         j: usize,
         rest: Option<Transform>,
     ) -> Result<Transform, SampleError> {
@@ -1292,7 +1318,7 @@ impl ClipView<'_> {
     }
 
     // Writer and mapped bindings retain one callback per joint in clip order.
-    fn sample_into<const VELOCITY: bool>(
+    pub(crate) fn sample_into<const VELOCITY: bool>(
         &self,
         interval: Interval,
         binding: ClipBindingRef<'_>,
@@ -1303,7 +1329,7 @@ impl ClipView<'_> {
         let rest = self.defaults(rest)?;
         let n = self.header.joint_count as usize;
         let mut decoder = Decoder::new(self, interval);
-        let level = SimdLevel::resolve(SimdMode::Auto);
+        let level = SimdLevel::resolve(interval.mode);
         let mut tr = [TrBlock8::IDENTITY; GROUP / 8];
         for group in 0..n.div_ceil(GROUP) {
             let start = group * GROUP;
@@ -1365,9 +1391,9 @@ impl ClipView<'_> {
         }
         Ok(())
     }
-    fn write_pose<const VELOCITY: bool>(
+    pub(crate) fn write_pose<const VELOCITY: bool>(
         &self,
-        time: SampleTime,
+        interval: Result<Interval<'_>, SampleError>,
         binding: ClipBindingRef<'_>,
         rest: Option<LocalPoseRef<'_>>,
         out: &mut LocalPoseMut<'_>,
@@ -1380,7 +1406,7 @@ impl ClipView<'_> {
                 actual: out.joint_count(),
             });
         }
-        let interval = self.interval(time)?;
+        let interval = interval?;
         let mut unit = true;
         if let ClipBindingRef::Mapped { missing_policy, .. } = binding {
             let preserve = missing_policy == MissingJointPolicy::Preserve
@@ -1407,7 +1433,7 @@ impl ClipView<'_> {
                 out.tr.fill(TrBlock8::IDENTITY);
             }
             let mut decoder = Decoder::new(self, interval);
-            let level = SimdLevel::resolve(SimdMode::Auto);
+            let level = SimdLevel::resolve(interval.mode);
             let scaled = rest.filter(|r| !r.all_scales_unit());
             let scales = scaled.is_some() || decoder.scales.is_some();
             for group in 0..expected.div_ceil(GROUP) {
@@ -1457,7 +1483,7 @@ impl ClipView<'_> {
         rest_pose: Option<LocalPoseRef<'_>>,
         out: &mut LocalPoseMut<'_>,
     ) -> Result<(), SampleError> {
-        self.write_pose::<false>(time, binding, rest_pose, out, |_, _| {})
+        self.write_pose::<false>(self.interval(time), binding, rest_pose, out, |_, _| {})
     }
     /// Write each target joint through a monomorphized output sink.
     pub fn sample_pose_writer<W: PoseWriter>(
@@ -1482,7 +1508,7 @@ impl ClipView<'_> {
         velocities: &mut V,
     ) -> Result<(), SampleError> {
         check_velocity_len(velocities, target_count(binding))?;
-        self.write_pose::<true>(time, binding, rest_pose, out, |j, v| {
+        self.write_pose::<true>(self.interval(time), binding, rest_pose, out, |j, v| {
             velocities.write_velocity(j, v)
         })
     }
@@ -1545,7 +1571,7 @@ impl ClipView<'_> {
     }
 }
 
-fn target_count(binding: ClipBindingRef<'_>) -> usize {
+pub(crate) fn target_count(binding: ClipBindingRef<'_>) -> usize {
     match binding {
         ClipBindingRef::Identity { joint_count } => joint_count,
         ClipBindingRef::Mapped {
@@ -1554,7 +1580,7 @@ fn target_count(binding: ClipBindingRef<'_>) -> usize {
     }
 }
 
-fn check_velocity_len(
+pub(crate) fn check_velocity_len(
     writer: &(impl VelocityWriter + ?Sized),
     expected: usize,
 ) -> Result<(), SampleError> {
