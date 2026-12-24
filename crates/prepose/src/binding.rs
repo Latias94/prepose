@@ -3,9 +3,9 @@
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 
-use crate::types::ClipBindingRef;
 #[cfg(feature = "alloc")]
 use crate::types::MissingJointPolicy;
+use crate::{BindError, ClipBindingRef, ClipView, DefaultPoseSource, MAX_JOINTS, SkeletonView};
 
 /// Validated clip-to-skeleton binding (`alloc` owning form; borrow via [`Self::as_ref`]).
 #[derive(Clone, Debug)]
@@ -50,5 +50,288 @@ impl ClipBinding {
                 coverage_mask: Some(coverage_mask),
             },
         }
+    }
+
+    /// Validate a one-to-one clip binding without allocating.
+    pub fn try_identity(
+        clip: &ClipView<'_>,
+        skeleton: &SkeletonView<'_>,
+    ) -> Result<Self, BindError> {
+        let binding = Self::Identity {
+            joint_count: skeleton.parents.len(),
+        };
+        validate_binding_ref(clip, skeleton, binding.as_ref())?;
+        Ok(binding)
+    }
+
+    /// Validate a unique target for every track and precompute joint coverage.
+    #[cfg(feature = "alloc")]
+    pub fn try_mapped(
+        clip: &ClipView<'_>,
+        skeleton: &SkeletonView<'_>,
+        track_to_joint: &[u16],
+        missing_policy: MissingJointPolicy,
+    ) -> Result<Self, BindError> {
+        let target_joint_count = skeleton.parents.len();
+        validate_binding_ref(
+            clip,
+            skeleton,
+            ClipBindingRef::Mapped {
+                target_joint_count,
+                track_to_joint,
+                missing_policy,
+                coverage_mask: None,
+            },
+        )?;
+        let default = if missing_policy == MissingJointPolicy::FillRest {
+            1.0
+        } else {
+            0.0
+        };
+        let mut coverage_mask = alloc::vec![default; target_joint_count].into_boxed_slice();
+        for &j in track_to_joint {
+            coverage_mask[j as usize] = 1.0;
+        }
+        Ok(Self::Mapped {
+            target_joint_count,
+            track_to_joint: track_to_joint.into(),
+            missing_policy,
+            coverage_mask,
+        })
+    }
+}
+
+fn check_len(expected: usize, actual: usize) -> Result<(), BindError> {
+    if actual != expected {
+        return Err(BindError::TrackCountMismatch { expected, actual });
+    }
+    Ok(())
+}
+
+/// Validate track and target counts, bind-pose compatibility, mapping uniqueness
+/// and optional coverage length. Coverage weights are checked by the blender.
+pub fn validate_binding_ref(
+    clip: &ClipView<'_>,
+    skeleton: &SkeletonView<'_>,
+    binding: ClipBindingRef<'_>,
+) -> Result<(), BindError> {
+    let skeleton_len = skeleton.parents.len();
+    if skeleton_len > MAX_JOINTS {
+        return Err(BindError::TooManyJoints(skeleton_len));
+    }
+    let header = clip.header();
+    let tracks = header.joint_count as usize;
+    match binding {
+        ClipBindingRef::Identity { joint_count } => {
+            check_len(tracks, skeleton_len)?;
+            check_len(tracks, joint_count)?;
+        }
+        ClipBindingRef::Mapped {
+            target_joint_count,
+            track_to_joint,
+            coverage_mask,
+            ..
+        } => {
+            check_len(tracks, track_to_joint.len())?;
+            check_len(skeleton_len, target_joint_count)?;
+            if let Some(mask) = coverage_mask {
+                check_len(skeleton_len, mask.len())?;
+            }
+        }
+    }
+    if header.default_pose_source == DefaultPoseSource::SkeletonBindPose
+        && header.skeleton_hash != 0
+        && header.skeleton_hash != skeleton.skeleton_hash
+    {
+        return Err(BindError::SkeletonHashMismatch {
+            clip_hash: header.skeleton_hash,
+            skeleton_hash: skeleton.skeleton_hash,
+        });
+    }
+    if let ClipBindingRef::Mapped { track_to_joint, .. } = binding {
+        check_mapping(track_to_joint, skeleton_len)?;
+    }
+    Ok(())
+}
+
+fn check_mapping(mapping: &[u16], skeleton_len: usize) -> Result<(), BindError> {
+    let mut seen = [0u64; 1024];
+    for &joint in mapping {
+        if joint as usize >= skeleton_len {
+            return Err(BindError::JointOutOfBounds {
+                joint,
+                skeleton_len,
+            });
+        }
+        let word = &mut seen[joint as usize / 64];
+        let bit = 1u64 << (joint % 64);
+        if *word & bit != 0 {
+            return Err(BindError::DuplicateTargetJoint(joint));
+        }
+        *word |= bit;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AdditiveMode, ClipHeader, LocalPoseRef, MissingJointPolicy, NO_PARENT, TrBlock8, format,
+    };
+
+    fn clip() -> ClipView<'static> {
+        ClipView {
+            bytes: &[],
+            sections: [format::SectionEntry::default(); format::SECTION_COUNT],
+            header: ClipHeader {
+                major: 0,
+                minor: 1,
+                total_words: 32,
+                required_features: 0,
+                optional_flags: 0,
+                joint_count: 2,
+                scalar_track_count: 0,
+                logical_frames: 0,
+                sample_rate_num: 30,
+                sample_rate_den: 1,
+                segment_count: 0,
+                segment_shift: 4,
+                default_pose_source: DefaultPoseSource::SkeletonBindPose,
+                additive_mode: AdditiveMode::None,
+                skeleton_hash: 1,
+                anim_rot_count: 0,
+                anim_trans_count: 0,
+                anim_scale_count: 0,
+                const_rot_count: 0,
+                content_hash: 0,
+            },
+        }
+    }
+
+    fn skeleton(parents: &[u16]) -> SkeletonView<'_> {
+        SkeletonView {
+            parents,
+            rest_pose: LocalPoseRef::try_new(parents.len(), &[TrBlock8::IDENTITY], None, true)
+                .unwrap(),
+            skeleton_hash: 1,
+        }
+    }
+
+    #[test]
+    fn identity_counts_and_hash() {
+        let mut c = clip();
+        let sk = skeleton(&[NO_PARENT, 0]);
+        ClipBinding::try_identity(&c, &sk).unwrap();
+        assert!(matches!(
+            ClipBinding::try_identity(&c, &skeleton(&[NO_PARENT])),
+            Err(BindError::TrackCountMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        c.header.skeleton_hash = 2;
+        assert!(matches!(
+            ClipBinding::try_identity(&c, &sk),
+            Err(BindError::SkeletonHashMismatch {
+                clip_hash: 2,
+                skeleton_hash: 1
+            })
+        ));
+        c.header.default_pose_source = DefaultPoseSource::Identity;
+        ClipBinding::try_identity(&c, &sk).unwrap();
+        c.header.default_pose_source = DefaultPoseSource::SkeletonBindPose;
+        c.header.skeleton_hash = 0;
+        ClipBinding::try_identity(&c, &sk).unwrap();
+    }
+
+    #[test]
+    fn borrowed_mapping_checks() {
+        let sk = skeleton(&[NO_PARENT, 0, 1]);
+        let validate = |track_to_joint: &[u16]| {
+            validate_binding_ref(
+                &clip(),
+                &sk,
+                ClipBindingRef::Mapped {
+                    target_joint_count: 3,
+                    track_to_joint,
+                    missing_policy: MissingJointPolicy::Preserve,
+                    coverage_mask: None,
+                },
+            )
+        };
+        validate(&[2, 0]).unwrap();
+        assert_eq!(validate(&[2, 2]), Err(BindError::DuplicateTargetJoint(2)));
+        assert_eq!(
+            validate(&[1, 3]),
+            Err(BindError::JointOutOfBounds {
+                joint: 3,
+                skeleton_len: 3
+            })
+        );
+        assert_eq!(
+            validate(&[0]),
+            Err(BindError::TrackCountMismatch {
+                expected: 2,
+                actual: 1
+            })
+        );
+        assert_eq!(
+            check_mapping(&[0, 64, 65533, 65533], MAX_JOINTS),
+            Err(BindError::DuplicateTargetJoint(65533))
+        );
+    }
+
+    #[test]
+    fn borrowed_target_limits_and_coverage_length() {
+        let sk = skeleton(&[NO_PARENT, 0]);
+        let large = SkeletonView {
+            parents: &[NO_PARENT; MAX_JOINTS + 1],
+            ..sk
+        };
+        assert!(
+            matches!(ClipBinding::try_identity(&clip(),&large), Err(BindError::TooManyJoints(n)) if n == MAX_JOINTS+1)
+        );
+        for (target_joint_count, coverage_mask) in [(1, None), (2, Some(&[1.0][..]))] {
+            let binding = ClipBindingRef::Mapped {
+                target_joint_count,
+                track_to_joint: &[0, 1],
+                missing_policy: MissingJointPolicy::FillRest,
+                coverage_mask,
+            };
+            assert_eq!(
+                validate_binding_ref(&clip(), &sk, binding),
+                Err(BindError::TrackCountMismatch {
+                    expected: 2,
+                    actual: 1
+                })
+            );
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn mapped_coverage() {
+        use MissingJointPolicy::*;
+        let sk = skeleton(&[NO_PARENT, 0, 1]);
+        for policy in [FillRest, ZeroWeightMask, IdentityAdditive, Preserve] {
+            let b = ClipBinding::try_mapped(&clip(), &sk, &[2, 0], policy).unwrap();
+            validate_binding_ref(&clip(), &sk, b.as_ref()).unwrap();
+            let ClipBindingRef::Mapped {
+                coverage_mask: Some(mask),
+                ..
+            } = b.as_ref()
+            else {
+                panic!()
+            };
+            assert_eq!(
+                mask,
+                &[1.0, if policy == FillRest { 1.0 } else { 0.0 }, 1.0]
+            );
+        }
+        assert!(matches!(
+            ClipBinding::try_mapped(&clip(), &sk, &[1, 1], Preserve),
+            Err(BindError::DuplicateTargetJoint(1))
+        ));
     }
 }
