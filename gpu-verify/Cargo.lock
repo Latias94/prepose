@@ -788,6 +788,8 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 [[package]]
 name = "verim"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1472417ea04bd4588eb1557523641082b7398e62d6cf1d4630612b3e217bed16"
 
 [[package]]
 name = "wasm-bindgen"

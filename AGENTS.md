@@ -7,7 +7,7 @@
 - `crates/prepose` (`#![no_std]`, alloc-free hot path via borrowed views, MSRV `1.85`): wire format constants (`format.rs`), deterministic arithmetic & `verim` SIMD wrappers (`math.rs`), `AoSoA<8>` (`TrBlock8` + optional `ScaleBlock8`) pose types (`types.rs`, `pose.rs`), time & sparse mask lookup (`time.rs`), validator (`wire.rs`), decompressor (`decode.rs`), root motion (`root_motion.rs`), scalar curves (`scalar_curves.rs`), binding (`binding.rs`), blender (`blend.rs`), and fast-path FK/skinning/DQS (`fk.rs`).
 - `crates/prepose-cook` (`std`, optional `rayon`, MSRV `1.85`): offline source canonicalization, uniform resampling, root motion extraction, layered precision presets, `scale_floor` propagation, Per-Segment Drop-Largest + 4-component physical XYZW clip range, normalized V2 bit-rate optimizer, real-decode certification, optional `BNDS`/`BFSL` TLV emission, and `pclip` v0.1 packer.
 - `crates/prepose-bench` (`publish = false`): integration tests, counting zero-alloc tests, 5-backend BLAKE3 parity tests, malformed-input fuzzing, and Criterion benchmarks.
-- `crates/verim` (`exclude`d temporary vendored mirror of `verim 0.1.0`): **never edit `crates/verim/src/*`**; swap to crates.io `verim = "0.1"` before publishing `prepose`.
+- `crates/prepose-sandbox` (`publish = false`): `wasm-bindgen` browser demo powering the Astro Starlight live playground.
 
 ## Mandatory Invariants
 1. **Zero `unsafe` in `prepose` and `prepose-cook`**: `#![forbid(unsafe_code)]` is workspace-enforced. All hardware SIMD intrinsics live solely inside `verim`.

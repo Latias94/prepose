@@ -1,5 +1,4 @@
 /target
-/crates/verim/target
 /repo-ref
 *.orig
 *.bak

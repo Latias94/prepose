@@ -7,7 +7,6 @@ on:
       - 'crates/prepose/**'
       - 'crates/prepose-cook/**'
       - 'crates/prepose-sandbox/**'
-      - 'crates/verim/**'
       - scripts/build_wasm_sandbox.py
       - Cargo.toml
       - Cargo.lock
