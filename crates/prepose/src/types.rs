@@ -354,8 +354,8 @@ pub enum RootTranslationBlend {
     /// Standard weighted vector average.
     Linear,
     /// Blend travel direction and scalar speed separately (ozz `MotionBlendingJob` style),
-    /// falling back deterministically to [`Self::Linear`] when opposite directions cancel below
-    /// `cancel_eps * weighted_length`.
+    /// falling back deterministically to [`Self::Linear`] when the weighted direction sum satisfies
+    /// `dir_len <= cancel_eps * total`, where `total` is the sum of weights.
     DirectionAndLength {
         /// Cancellation fallback threshold in `[0.0, 1.0)` (recommended `1.0e-4`).
         cancel_eps: f32,
@@ -390,11 +390,22 @@ pub trait PoseWriter {
 
 /// Output sink for per-joint analytic velocities produced by `sample_with_velocity`.
 pub trait VelocityWriter {
+    /// Optional exact slice length checked before writing velocities.
+    #[inline]
+    fn expected_len(&self) -> Option<usize> {
+        None
+    }
+
     /// Write parent-frame linear and spatial angular velocity for `joint`.
     fn write_velocity(&mut self, joint: usize, velocity: JointVelocity);
 }
 
 impl VelocityWriter for [JointVelocity] {
+    #[inline]
+    fn expected_len(&self) -> Option<usize> {
+        Some(self.len())
+    }
+
     #[inline]
     fn write_velocity(&mut self, joint: usize, velocity: JointVelocity) {
         if let Some(slot) = self.get_mut(joint) {
@@ -721,9 +732,20 @@ impl<'a> LocalPoseMut<'a> {
         self.tr
     }
 
-    /// Optional mutable access to underlying `ScaleBlock8` slice.
+    /// Materialize implicit unit scales before allowing direct edits.
     #[inline]
     pub fn scale_blocks_mut(&mut self) -> Option<&mut [ScaleBlock8]> {
+        let blocks = self.scale.as_deref_mut()?;
+        if self.all_scales_unit.get() {
+            blocks.fill(ScaleBlock8::IDENTITY);
+            self.all_scales_unit.set(false);
+        }
+        Some(blocks)
+    }
+
+    // Only for full overwrites that explicitly maintain the scale flag.
+    #[inline]
+    pub(crate) fn scale_blocks_mut_raw(&mut self) -> Option<&mut [ScaleBlock8]> {
         self.scale.as_deref_mut()
     }
 
@@ -742,6 +764,12 @@ impl<'a> LocalPoseMut<'a> {
     /// Update the conservative `all_scales_unit` flag.
     #[inline]
     pub fn set_all_scales_unit(&mut self, all_unit: bool) {
+        // An untracked view loses its flag on drop. Its backing storage must stand alone.
+        if all_unit && matches!(self.all_scales_unit, ScaleFlag::Owned(_)) {
+            if let Some(blocks) = self.scale.as_deref_mut() {
+                blocks.fill(ScaleBlock8::IDENTITY);
+            }
+        }
         self.all_scales_unit.set(all_unit || self.scale.is_none());
     }
 
@@ -772,13 +800,7 @@ impl<'a> LocalPoseMut<'a> {
         if s == Vec3::ONE && self.all_scales_unit.get() {
             return true;
         }
-        if let Some(blocks) = self.scale.as_deref_mut() {
-            if self.all_scales_unit.get() {
-                for blk in blocks.iter_mut() {
-                    *blk = ScaleBlock8::IDENTITY;
-                }
-                self.all_scales_unit.set(false);
-            }
+        if let Some(blocks) = self.scale_blocks_mut() {
             let b = &mut blocks[i >> 3];
             let l = i & 7;
             b.sx[l] = s.x;
@@ -793,6 +815,9 @@ impl<'a> LocalPoseMut<'a> {
     /// Write full local transform for joint `i`. Returns `false` if non-unit scale lacked storage.
     #[inline]
     pub fn set_transform(&mut self, i: usize, t: Transform) -> bool {
+        if t.scale != Vec3::ONE && !self.has_scale_storage() {
+            return false;
+        }
         self.set_translation(i, t.translation);
         self.set_rotation(i, t.rotation);
         self.set_scale(i, t.scale)
@@ -901,6 +926,19 @@ impl AdditivePose {
 }
 
 impl<'a> PoseAccumulatorMut<'a> {
+    /// Validate buffer sizes and clear all sums and metadata for a new blend.
+    pub fn try_new_zeroed(
+        joint_count: usize,
+        tr: &'a mut [TrBlock8],
+        scale: Option<&'a mut [ScaleBlock8]>,
+        weights: &'a mut [[f32; 8]],
+        meta: &'a mut AccumulatorMeta,
+    ) -> Option<Self> {
+        let mut acc = Self::try_new(joint_count, tr, scale, weights, meta)?;
+        acc.reset();
+        Some(acc)
+    }
+
     /// Construct a borrowed pose accumulator over caller-owned buffers (`no_alloc` safe).
     #[inline]
     pub fn try_new(

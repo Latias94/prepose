@@ -61,11 +61,14 @@ impl PoseBlender {
         layer: BlendLayer<'_>,
         mode: SimdMode,
     ) -> Result<(), BlendError> {
-        layer.validate(acc.joint_count)?;
+        layer.validate(acc.joint_count, false)?;
+        let meta = &mut *acc.meta;
+        if meta.num_passes == u32::MAX {
+            return Err(BlendError::InvalidWeight);
+        }
         if layer.weight <= 0.0 {
             return Ok(());
         }
-        let meta = &mut *acc.meta;
         // Caller-owned metadata can be reborrowed with a different storage set.
         if meta.has_non_unit_scale && acc.scale.is_none() {
             return Err(BlendError::MissingScaleStorage);
@@ -248,7 +251,7 @@ impl PoseBlender {
 }
 
 impl BlendLayer<'_> {
-    fn validate(&self, n: usize) -> Result<(), BlendError> {
+    fn validate(&self, n: usize, signed: bool) -> Result<(), BlendError> {
         if !self.weight.is_finite() {
             return Err(BlendError::InvalidWeight);
         }
@@ -260,22 +263,41 @@ impl BlendLayer<'_> {
                     actual: mask.len(),
                 });
             }
-            if mask.iter().any(|x| !x.is_finite()) {
-                return Err(BlendError::InvalidWeight);
+        }
+        if self.joint_mask.is_some() || self.coverage_mask.is_some() {
+            for j in 0..n {
+                let [joint, coverage] = self.factors(j);
+                if !joint.is_finite()
+                    || !coverage.is_finite()
+                    || !self.product(joint, coverage, signed).is_finite()
+                {
+                    return Err(BlendError::InvalidWeight);
+                }
             }
         }
         Ok(())
     }
 
+    fn factors(&self, j: usize) -> [f32; 2] {
+        [self.joint_mask, self.coverage_mask].map(|mask| mask.map_or(1.0, |m| m[j]))
+    }
+
+    fn product(&self, joint: f32, coverage: f32, signed: bool) -> f32 {
+        let inactive = |v| if signed { v == 0.0 } else { v <= 0.0 };
+        if inactive(self.weight) || inactive(joint) || inactive(coverage) {
+            return 0.0;
+        }
+        self.weight * joint * coverage
+    }
+
     fn signed_weight(&self, j: usize, clamp: bool) -> f32 {
-        let w = self.weight
-            * self.joint_mask.map_or(1.0, |m| m[j])
-            * self.coverage_mask.map_or(1.0, |m| m[j]);
+        let [joint, coverage] = self.factors(j);
+        let w = self.product(joint, coverage, true);
         if clamp { w.clamp(-1.0, 1.0) } else { w }
     }
 
     fn validate_additive(&self, base: &LocalPoseMut<'_>, clamp: bool) -> Result<(), BlendError> {
-        self.validate(base.joint_count())?;
+        self.validate(base.joint_count(), true)?;
         if self.weight == 0.0 || self.pose.all_scales_unit() {
             return Ok(());
         }
@@ -316,16 +338,31 @@ impl BlendLayer<'_> {
     #[inline(always)]
     fn weights<S: Simd>(&self, s: S, start: usize, signed: bool) -> S::F32s {
         let count = self.pose.joint_count().saturating_sub(start);
+        let zero = s.splat_f32(0.0);
         let mut w = s.splat_f32(self.weight);
-        for mask in [self.joint_mask, self.coverage_mask].into_iter().flatten() {
-            let m = if count >= S::LANES {
+        let load = |mask: &[f32]| {
+            if count >= S::LANES {
                 s.load_f32s(&mask[start..])
             } else {
                 let mut tail = [0.0; 8];
                 tail[..count].copy_from_slice(&mask[mask.len() - count..]);
                 s.load_f32s(&tail)
+            }
+        };
+        if self.joint_mask.is_some() || self.coverage_mask.is_some() {
+            let [joint, coverage] = [self.joint_mask, self.coverage_mask]
+                .map(|m| m.map_or_else(|| s.splat_f32(1.0), load));
+            let inactive = |v| {
+                if signed {
+                    s.cmp_eq(v, zero)
+                } else {
+                    s.cmp_le(v, zero)
+                }
             };
-            w = s.mul(w, if signed { m } else { s.max_zero(m) });
+            let skip = s.mask_or(inactive(w), s.mask_or(inactive(joint), inactive(coverage)));
+            // Suppress the first multiply too: MAX * 2 * 0 must never form Inf * 0.
+            let active = s.select(skip, zero, w);
+            w = s.select(skip, zero, s.mul(s.mul(active, joint), coverage));
         }
         if count < S::LANES {
             s.select(s.active_lanes_mask(count), w, s.splat_f32(0.0))
@@ -387,15 +424,23 @@ impl SimdDispatch for Accumulate<'_, '_> {
             let mut sub = 0;
             while sub < 8 {
                 let w = layer.weights(s, b * 8 + sub, false);
+                let zero_w = s.cmp_eq(w, s.splat_f32(0.0));
                 let accumulate = |dst: &mut [f32; 8], v| {
-                    let sum = s.add(s.load_f32s(&dst[sub..]), s.mul(v, w));
-                    s.store_f32s(sum, &mut dst[sub..]);
+                    let old = s.load_f32s(&dst[sub..]);
+                    let sum = s.add(old, s.mul(v, w));
+                    s.store_f32s(s.select(zero_w, old, sum), &mut dst[sub..]);
                 };
                 accumulate(&mut dst.tx, s.load_f32s(&src.tx[sub..]));
                 accumulate(&mut dst.ty, s.load_f32s(&src.ty[sub..]));
                 accumulate(&mut dst.tz, s.load_f32s(&src.tz[sub..]));
-                let q = add_aligned(s, rotation(s, dst, sub), rotation(s, src, sub), w);
-                store_rotation(s, dst, sub, q);
+                let old = rotation(s, dst, sub);
+                let q = add_aligned(s, old, rotation(s, src, sub), w);
+                store_rotation(
+                    s,
+                    dst,
+                    sub,
+                    core::array::from_fn(|i| s.select(zero_w, old[i], q[i])),
+                );
                 if acc.meta.has_partial_pass {
                     let weights = &mut acc.weights[b][sub..];
                     s.store_f32s(s.add(s.load_f32s(weights), w), weights);
@@ -437,11 +482,12 @@ impl SimdDispatch for Finalize<'_, '_, '_> {
         } else {
             s.splat_f32(acc.global_weight())
         };
-        for (b, dst) in out.tr.iter_mut().enumerate() {
+        for b in 0..out.block_count() {
             let src = &acc.tr[b];
             let r = &rest.tr[b];
             let mut sub = 0;
             while sub < 8 {
+                let dst = &mut out.tr[b];
                 let load = |v: &[f32; 8]| s.load_f32s(&v[sub..]);
                 let w = if acc.has_partial_pass() && acc.num_passes() != 0 {
                     load(&acc.weights[b])
@@ -474,7 +520,7 @@ impl SimdDispatch for Finalize<'_, '_, '_> {
                     } else {
                         [w; 3]
                     };
-                    let scale = &mut out.scale.as_deref_mut().unwrap()[b];
+                    let scale = &mut out.scale_blocks_mut_raw().unwrap()[b];
                     let rs = scales(s, rest, b, sub);
                     finish(&mut scale.sx, sums[0], rs[0]);
                     finish(&mut scale.sy, sums[1], rs[1]);
@@ -557,7 +603,7 @@ impl SimdDispatch for Additive<'_, '_> {
                     );
                 }
                 let base_unit = base.all_scales_unit.get();
-                if !layer.pose.all_scales_unit() || !base_unit {
+                if !layer.pose.all_scales_unit() {
                     let scale = &mut base.scale.as_deref_mut().unwrap()[b];
                     let apply_scale = |dst: &mut [f32; 8], delta| {
                         let old = if base_unit {
@@ -589,18 +635,26 @@ pub fn blend_root_motion(
     layers: &[(RootMotionDelta, f32)],
     policy: RootTranslationBlend,
 ) -> RootMotionDelta {
+    let valid = |(delta, w): &&(RootMotionDelta, f32)| {
+        w.is_finite() && *w > 0.0 && delta.translation.is_finite() && delta.rotation.is_finite()
+    };
+    let layers = layers.iter().filter(valid);
+    let max_w = layers.clone().map(|&(_, w)| w).fold(0.0, f32::max);
+    if max_w == 0.0 {
+        return RootMotionDelta::IDENTITY;
+    }
     let mut total = 0.0;
-    let mut translation = Vec3::ZERO;
+    let mut sum = [0.0; 3];
     let mut rotation = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
     let mut dir = Vec3::ZERO;
     let mut length = 0.0;
-    for &(delta, w) in layers {
-        if !w.is_finite() || w <= 0.0 {
-            continue;
-        }
-        total += w;
+    for &(delta, weight) in layers {
+        let w = weight / max_w;
+        total += f64::from(w);
         let t = delta.translation;
-        translation += t * w;
+        for (component, value) in sum.iter_mut().zip(t.to_array()) {
+            *component += f64::from(value) * f64::from(w);
+        }
         let q = delta.rotation;
         let aligned = if math::quat_dot(rotation, q) < 0.0 {
             -q
@@ -610,17 +664,17 @@ pub fn blend_root_motion(
         rotation += aligned * w;
         if matches!(policy, RootTranslationBlend::DirectionAndLength { .. }) {
             dir += math::vec3_normalize_or(t, Vec3::ZERO) * w;
-            length += math::sqrt_f32(math::vec3_length_sq(t)) * w;
+            length += f64::from(math::vec3_length(t)) * f64::from(w);
         }
     }
-    if total <= 0.0 {
-        return RootMotionDelta::IDENTITY;
-    }
-    translation /= total;
+    let mut translation = Vec3::from_array(sum.map(|v| (v / total) as f32));
     if let RootTranslationBlend::DirectionAndLength { cancel_eps } = policy {
-        let dir_len = math::sqrt_f32(math::vec3_length_sq(dir));
-        let weighted_len = length / total;
-        if weighted_len > 1e-12 && dir_len > cancel_eps.max(0.0) * total {
+        let dir_len = math::vec3_length(dir);
+        let weighted_len = (length / total) as f32;
+        if weighted_len.is_finite()
+            && weighted_len > 1e-12
+            && dir_len > cancel_eps.max(0.0) * total as f32
+        {
             translation = (dir / dir_len) * weighted_len;
         }
     }
@@ -1083,6 +1137,149 @@ mod tests {
             PoseBlender::finalize(&acc, unit.as_ref(), &bad, &mut out.as_mut()),
             Err(BlendError::InvalidThreshold)
         );
+    }
+
+    #[test]
+    fn zero_factors_precede_overflow_and_pass_limits_are_checked() {
+        let pose = LocalPose::identity(1, false);
+        let mut base = LocalPose::identity(1, false);
+        let mut storage = PoseAccumulator::new(1, false);
+        let mut acc = storage.as_mut();
+        let masked = BlendLayer {
+            joint_mask: Some(&[2.0]),
+            coverage_mask: Some(&[0.0]),
+            ..layer(&pose, f32::MAX)
+        };
+        assert_eq!(masked.signed_weight(0, false).to_bits(), 0);
+        PoseBlender::accumulate_layer(&mut acc, masked, SimdMode::Auto).unwrap();
+        assert_eq!(acc.weight_blocks()[0][0].to_bits(), 0);
+        assert_eq!(acc.tr_blocks()[0], TrBlock8::ZERO);
+        let apply = |base: &mut LocalPose, l: BlendLayer<'_>| {
+            PoseBlender::apply_additive_local(
+                &mut base.as_mut(),
+                delta(&pose),
+                l.weight,
+                l.joint_mask,
+                l.coverage_mask,
+                &BlendModeConfig::default(),
+            )
+        };
+        apply(&mut base, masked).unwrap();
+        assert_eq!(base, pose);
+        let overflow = BlendLayer {
+            coverage_mask: Some(&[1.0]),
+            ..masked
+        };
+        assert_eq!(apply(&mut base, overflow), Err(BlendError::InvalidWeight));
+        assert_eq!(
+            PoseBlender::accumulate_layer(&mut acc, overflow, SimdMode::Auto),
+            Err(BlendError::InvalidWeight)
+        );
+        let negative = BlendLayer {
+            coverage_mask: Some(&[-1.0]),
+            ..masked
+        };
+        PoseBlender::accumulate_layer(&mut acc, negative, SimdMode::Auto).unwrap();
+        assert_eq!(acc.weight_blocks()[0][0].to_bits(), 0);
+        acc.meta.num_passes = u32::MAX;
+        assert_eq!(
+            PoseBlender::accumulate_layer(&mut acc, layer(&pose, 1.0), SimdMode::Auto),
+            Err(BlendError::InvalidWeight)
+        );
+        assert_eq!(acc.num_passes(), u32::MAX);
+        assert_eq!(acc.tr_blocks()[0], TrBlock8::ZERO);
+    }
+
+    #[test]
+    fn uncovered_nan_components_cannot_corrupt_previous_sums() {
+        let good = Transform::new(Vec3::X, Quat::IDENTITY, Vec3::splat(2.0));
+        let bad = Transform::new(
+            Vec3::splat(f32::NAN),
+            Quat::from_array([f32::NAN; 4]),
+            Vec3::splat(f32::NAN),
+        );
+        let source = LocalPose::from_transforms(&[good, good]);
+        let partial = LocalPose::from_transforms(&[bad, good]);
+        for mode in [SimdMode::Scalar4, SimdMode::Auto] {
+            let mut storage = PoseAccumulator::new(2, true);
+            let mut acc = storage.as_mut();
+            PoseBlender::accumulate_layer(&mut acc, layer(&source, 1.0), mode).unwrap();
+            PoseBlender::accumulate_layer(
+                &mut acc,
+                BlendLayer {
+                    coverage_mask: Some(&[0.0, 1.0]),
+                    ..layer(&partial, 1.0)
+                },
+                mode,
+            )
+            .unwrap();
+            assert_eq!(acc.tr_blocks()[0].tx[..2], [1.0, 2.0]);
+            assert_eq!(acc.tr_blocks()[0].rw[..2], [1.0, 2.0]);
+            assert_eq!(acc.scale_blocks().unwrap()[0].sx[..2], [2.0, 4.0]);
+            let mut out = LocalPose::identity(2, true);
+            PoseBlender::finalize(
+                &acc,
+                source.as_ref(),
+                &BlendModeConfig::default(),
+                &mut out.as_mut(),
+            )
+            .unwrap();
+            assert_eq!(out, source);
+        }
+    }
+
+    #[test]
+    fn unit_additive_preserves_scaled_base_at_large_negative_weight() {
+        let unit = LocalPose::identity(1, true);
+        let mut base = LocalPose::from_transforms(&[Transform::new(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::splat(2.0),
+        )]);
+        PoseBlender::apply_additive_local(
+            &mut base.as_mut(),
+            delta(&unit),
+            -33_554_432.0,
+            None,
+            None,
+            &BlendModeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(base.as_ref().scale(0), Vec3::splat(2.0));
+    }
+
+    #[test]
+    fn root_blend_scales_large_weights_and_ignores_invalid_deltas() {
+        let valid = RootMotionDelta {
+            translation: Vec3::X * 1e20,
+            rotation: Quat::IDENTITY,
+        };
+        let bad_t = RootMotionDelta {
+            translation: Vec3::splat(f32::INFINITY),
+            ..valid
+        };
+        let bad_q = RootMotionDelta {
+            rotation: Quat::from_array([f32::NAN; 4]),
+            ..valid
+        };
+        for policy in [
+            RootTranslationBlend::Linear,
+            RootTranslationBlend::default(),
+        ] {
+            for w in [1e20, f32::MAX] {
+                assert_eq!(
+                    blend_root_motion(
+                        &[(valid, w), (bad_t, f32::MAX), (bad_q, f32::MAX), (valid, w)],
+                        policy
+                    ),
+                    valid
+                );
+            }
+            assert_eq!(
+                blend_root_motion(&[(bad_q, 1.0), (bad_t, 1.0)], policy),
+                RootMotionDelta::IDENTITY
+            );
+        }
     }
 
     #[test]

@@ -120,6 +120,8 @@ impl ClipView<'_> {
     }
 
     /// Sample all scalar tracks with one sequential pass over the format bytes.
+    /// For sparse Mixed curves, bit `local_frame0` of `step_mask` governs the
+    /// entire physical span starting at that resident frame, including stripped frames.
     pub fn sample_scalars(&self, time: SampleTime, out: &mut [f32]) -> Result<(), SampleError> {
         let n = self.header.scalar_track_count as usize;
         if n == 0 {
@@ -187,12 +189,20 @@ impl ClipView<'_> {
                             Frame::new(segment(pair.seg0), pair.rank0),
                             Frame::new(segment(pair.seg1), pair.rank1),
                         ];
-                        let offsets = frames.map(|f| {
+                        let offset = |f: Frame| {
                             (0..ranks.animated)
                                 .map(|a| scalar_bits(f.format(self, a)))
                                 .sum::<u32>()
-                        });
-                        stream = Some((pair, frames, offsets));
+                        };
+                        let left = offset(frames[0]);
+                        let right = if frames[0].desc.format_words_offset
+                            == frames[1].desc.format_words_offset
+                        {
+                            left
+                        } else {
+                            offset(frames[1])
+                        };
+                        stream = Some((pair, frames, [left, right]));
                     }
                     let (pair, frames, offsets) = stream.as_mut().unwrap();
                     let step = match code >> 2 {

@@ -38,19 +38,18 @@ impl LocalPoseMut<'_> {
     /// Reset every lane, including any reserved scale storage, to identity.
     pub fn reset_identity(&mut self) {
         self.tr.fill(TrBlock8::IDENTITY);
-        if let Some(scale) = &mut self.scale {
+        if let Some(scale) = self.scale_blocks_mut_raw() {
             scale.fill(ScaleBlock8::IDENTITY);
         }
-        self.set_all_scales_unit(true);
+        self.all_scales_unit.set(true);
     }
 
-    /// Copy a pose, leaving reserved scale data implicit for unit-scale sources.
+    /// Copy a pose, keeping unit scales implicit when the destination tracks the flag.
     pub fn copy_from(&mut self, src: LocalPoseRef<'_>) -> Result<(), BlendError> {
         check_count(self.joint_count, src.joint_count())?;
         if !src.all_scales_unit() {
             let dst = self
-                .scale
-                .as_deref_mut()
+                .scale_blocks_mut_raw()
                 .ok_or(BlendError::MissingScaleStorage)?;
             dst.copy_from_slice(src.scale_blocks().ok_or(BlendError::MissingScaleStorage)?);
         }
@@ -249,5 +248,68 @@ mod tests {
         assert!(copy.all_scales_unit());
         assert_eq!(copy.as_ref().scale(8), Vec3::ONE);
         assert_eq!(copy.as_ref().scale_blocks().unwrap()[1].sx[0], 2.0);
+    }
+}
+
+#[cfg(test)]
+mod borrowed_tests {
+    use super::*;
+    use crate::{AccumulatorMeta, BlendModeConfig, PoseBlender};
+    use glam::Quat;
+
+    #[test]
+    fn untracked_unit_scales_survive_reborrowing_and_zeroed_accumulator() {
+        let unit = LocalPoseRef::try_new(1, &[TrBlock8::IDENTITY], None, true).unwrap();
+        let mut tr = [TrBlock8::IDENTITY];
+        let mut scales = [ScaleBlock8::IDENTITY];
+        let mut sums = [TrBlock8::IDENTITY];
+        let mut scale_sums = [ScaleBlock8::IDENTITY];
+        let mut weights = [[2.0; 8]];
+        let mut meta = AccumulatorMeta {
+            num_passes: 7,
+            global_weight: 2.0,
+            has_non_unit_scale: true,
+            has_partial_pass: true,
+        };
+        let acc = PoseAccumulatorMut::try_new_zeroed(
+            1,
+            &mut sums,
+            Some(&mut scale_sums),
+            &mut weights,
+            &mut meta,
+        )
+        .unwrap();
+        assert_eq!(acc.tr_blocks(), &[TrBlock8::ZERO]);
+        assert_eq!(acc.scale_blocks().unwrap(), &[ScaleBlock8::ZERO]);
+        assert_eq!(acc.weight_blocks(), &[[0.0; 8]]);
+        assert_eq!(*acc.meta, AccumulatorMeta::default());
+        for finalize in [false, true] {
+            let mut out = LocalPoseMut::try_new(1, &mut tr, Some(&mut scales)).unwrap();
+            assert!(out.set_scale(0, Vec3::splat(2.0)));
+            if finalize {
+                PoseBlender::finalize(&acc, unit, &BlendModeConfig::default(), &mut out).unwrap();
+            } else {
+                out.copy_from(unit).unwrap();
+            }
+            let view = LocalPoseMut::try_new(1, &mut tr, Some(&mut scales)).unwrap();
+            assert_eq!(view.as_ref().scale(0), Vec3::ONE);
+        }
+    }
+
+    #[test]
+    fn direct_scale_edits_materialize_units_and_missing_storage_is_atomic() {
+        let mut tr = [TrBlock8::IDENTITY];
+        let mut scales = [ScaleBlock8::ZERO];
+        let mut unit = true;
+        let mut view =
+            LocalPoseMut::try_new_tracked(2, &mut tr, Some(&mut scales), &mut unit).unwrap();
+        view.scale_blocks_mut().unwrap()[0].sx[0] = 2.0;
+        assert_eq!(view.as_ref().scale(0), Vec3::new(2.0, 1.0, 1.0));
+        assert!(view.set_scale(1, Vec3::splat(3.0)));
+        assert_eq!(view.as_ref().scale(0), Vec3::new(2.0, 1.0, 1.0));
+        assert!(!unit);
+        let mut unscaled = LocalPoseMut::try_new(2, &mut tr, None).unwrap();
+        assert!(!unscaled.set_transform(0, Transform::new(Vec3::X, -Quat::IDENTITY, Vec3::ZERO)));
+        assert_eq!(unscaled.as_ref().transform(0), Transform::IDENTITY);
     }
 }

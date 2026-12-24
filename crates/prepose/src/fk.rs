@@ -352,13 +352,20 @@ pub fn local_to_dual_quats(
     let n = skeleton.parents.len();
     validate_models(skeleton.parents, locals, model_scratch)?;
     validate_palette(n, Some(palette_bones), inverse_bind, out.len())?;
-    if !locals.all_scales_unit()
-        && (0..n).any(|j| {
+    for j in 0..n {
+        let q = locals.rotation(j);
+        if !locals.translation(j).is_finite()
+            || !q.is_finite()
+            || (math::quat_dot(q, q) - 1.0).abs() > 1e-2
+        {
+            return Err(FkError::UnsupportedScaleForDualQuat);
+        }
+        if !locals.all_scales_unit() {
             let scale = locals.scale(j);
-            !scale.is_finite() || (scale - Vec3::ONE).abs().max_element() > 1e-5
-        })
-    {
-        return Err(FkError::UnsupportedScaleForDualQuat);
+            if !scale.is_finite() || (scale - Vec3::ONE).abs().max_element() > 1e-5 {
+                return Err(FkError::UnsupportedScaleForDualQuat);
+            }
+        }
     }
     for matrix in [character_root, space_from_world]
         .iter()
@@ -397,9 +404,10 @@ fn is_rigid(a: &Affine3A) -> bool {
     let x = Vec3::from(a.matrix3.x_axis);
     let y = Vec3::from(a.matrix3.y_axis);
     let z = Vec3::from(a.matrix3.z_axis);
-    [x, y, z]
-        .into_iter()
-        .all(|v| (math::vec3_length_sq(v) - 1.0).abs() <= EPS)
+    a.translation.is_finite()
+        && [x, y, z]
+            .into_iter()
+            .all(|v| (math::vec3_length_sq(v) - 1.0).abs() <= EPS)
         && math::vec3_dot(x, y).abs() <= EPS
         && math::vec3_dot(x, z).abs() <= EPS
         && math::vec3_dot(y, z).abs() <= EPS
@@ -637,6 +645,37 @@ mod tests {
                 skeleton_len: 3
             })
         );
+    }
+
+    #[test]
+    fn dual_quats_reject_invalid_rigid_inputs_even_off_palette() {
+        let id = Affine3A::IDENTITY;
+        let mut bad_root = id;
+        bad_root.translation.x = f32::INFINITY;
+        for (t, q, root) in [
+            (Vec3::ZERO, Quat::IDENTITY, bad_root),
+            (Vec3::splat(f32::NAN), Quat::IDENTITY, id),
+            (Vec3::ZERO, Quat::from_array([f32::NAN; 4]), id),
+            (Vec3::ZERO, Quat::from_array([0.0; 4]), id),
+            (Vec3::ZERO, Quat::IDENTITY * 1.1, id),
+        ] {
+            let pose =
+                LocalPose::from_transforms(&[Transform::IDENTITY, Transform::new(t, q, Vec3::ONE)]);
+            let sk = skeleton(&[NO_PARENT, 0], &pose);
+            assert_eq!(
+                local_to_dual_quats(
+                    &sk,
+                    pose.as_ref(),
+                    root,
+                    id,
+                    &[0],
+                    &[id],
+                    &mut [id; 2],
+                    &mut [DualQuat::IDENTITY]
+                ),
+                Err(FkError::UnsupportedScaleForDualQuat)
+            );
+        }
     }
 
     #[test]

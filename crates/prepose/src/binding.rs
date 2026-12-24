@@ -3,7 +3,6 @@
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 
-#[cfg(feature = "alloc")]
 use crate::types::MissingJointPolicy;
 use crate::{BindError, ClipBindingRef, ClipView, DefaultPoseSource, MAX_JOINTS, SkeletonView};
 
@@ -109,7 +108,7 @@ fn check_len(expected: usize, actual: usize) -> Result<(), BindError> {
 }
 
 /// Validate track and target counts, bind-pose compatibility, mapping uniqueness
-/// and optional coverage length. Coverage weights are checked by the blender.
+/// and optional coverage weights, including the missing-joint policy.
 pub fn validate_binding_ref(
     clip: &ClipView<'_>,
     skeleton: &SkeletonView<'_>,
@@ -119,6 +118,7 @@ pub fn validate_binding_ref(
     if skeleton_len > MAX_JOINTS {
         return Err(BindError::TooManyJoints(skeleton_len));
     }
+    check_len(skeleton_len, skeleton.rest_pose.joint_count())?;
     let header = clip.header();
     let tracks = header.joint_count as usize;
     match binding {
@@ -148,14 +148,52 @@ pub fn validate_binding_ref(
             skeleton_hash: skeleton.skeleton_hash,
         });
     }
-    if let ClipBindingRef::Mapped { track_to_joint, .. } = binding {
-        check_mapping(track_to_joint, skeleton_len)?;
+    if let ClipBindingRef::Mapped {
+        track_to_joint,
+        missing_policy,
+        coverage_mask,
+        ..
+    } = binding
+    {
+        with_joint_bitmap(skeleton_len, |seen| {
+            check_mapping(track_to_joint, skeleton_len, seen)?;
+            if let Some(mask) = coverage_mask {
+                for (j, &weight) in mask.iter().enumerate() {
+                    let mapped = seen[j / 64] & (1 << (j % 64)) != 0;
+                    if !weight.is_finite()
+                        || weight < 0.0
+                        || (!mapped
+                            && missing_policy != MissingJointPolicy::FillRest
+                            && weight != 0.0)
+                    {
+                        return Err(BindError::InvalidCoverageMask { joint: j });
+                    }
+                }
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
 
-fn check_mapping(mapping: &[u16], skeleton_len: usize) -> Result<(), BindError> {
-    let mut seen = [0u64; 1024];
+// Keep the large stack frame out of the common small-rig path.
+pub(crate) fn with_joint_bitmap<T>(joints: usize, visit: impl FnOnce(&mut [u64]) -> T) -> T {
+    #[inline(never)]
+    fn large<const WORDS: usize, T>(visit: impl FnOnce(&mut [u64]) -> T) -> T {
+        visit(&mut [0; WORDS])
+    }
+    match joints {
+        0..=256 => visit(&mut [0; 4]),
+        257..=1024 => large::<16, _>(visit),
+        _ => large::<1024, _>(visit),
+    }
+}
+
+pub(crate) fn check_mapping(
+    mapping: &[u16],
+    skeleton_len: usize,
+    seen: &mut [u64],
+) -> Result<(), BindError> {
     for &joint in mapping {
         if joint as usize >= skeleton_len {
             return Err(BindError::JointOutOfBounds {
@@ -279,9 +317,68 @@ mod tests {
             })
         );
         assert_eq!(
-            check_mapping(&[0, 64, 65533, 65533], MAX_JOINTS),
+            check_mapping(&[0, 64, 65533, 65533], MAX_JOINTS, &mut [0; 1024]),
             Err(BindError::DuplicateTargetJoint(65533))
         );
+    }
+
+    #[test]
+    fn rest_pose_length_and_policy_specific_coverage() {
+        use MissingJointPolicy::*;
+        let sk = skeleton(&[NO_PARENT, 0, 1]);
+        let short = SkeletonView {
+            parents: &[NO_PARENT, 0],
+            ..sk
+        };
+        assert_eq!(
+            validate_binding_ref(&clip(), &short, ClipBindingRef::Identity { joint_count: 2 }),
+            Err(BindError::TrackCountMismatch {
+                expected: 2,
+                actual: 3
+            })
+        );
+        for policy in [FillRest, ZeroWeightMask, IdentityAdditive, Preserve] {
+            let validate = |mask: &[f32]| {
+                validate_binding_ref(
+                    &clip(),
+                    &sk,
+                    ClipBindingRef::Mapped {
+                        target_joint_count: 3,
+                        track_to_joint: &[2, 0],
+                        missing_policy: policy,
+                        coverage_mask: Some(mask),
+                    },
+                )
+            };
+            assert_eq!(validate(&[1.0, 0.0, 1.0]), Ok(()));
+            if policy == FillRest {
+                assert_eq!(validate(&[1.0; 3]), Ok(()));
+            } else {
+                assert_eq!(
+                    validate(&[1.0; 3]),
+                    Err(BindError::InvalidCoverageMask { joint: 1 })
+                );
+            }
+            for w in [-1.0, f32::INFINITY, f32::NAN] {
+                assert_eq!(
+                    validate(&[w, 0.0, 1.0]),
+                    Err(BindError::InvalidCoverageMask { joint: 0 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bitmap_tiers_cover_the_last_joint() {
+        for n in [256, 257, 1024, 1025, MAX_JOINTS] {
+            let last = (n - 1) as u16;
+            with_joint_bitmap(n, |seen| {
+                assert_eq!(
+                    check_mapping(&[0, last, last], n, seen),
+                    Err(BindError::DuplicateTargetJoint(last))
+                );
+            });
+        }
     }
 
     #[test]

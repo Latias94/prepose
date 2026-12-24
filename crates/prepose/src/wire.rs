@@ -1091,6 +1091,50 @@ mod tests {
     }
 
     #[test]
+    fn reordered_streams_match_random_access_across_segment_seams() {
+        let mut w = fixture(20, 4, true);
+        let classes = w[16] as usize;
+        // Interleave each channel's constant and default with animated tracks.
+        for channel in 0..3 {
+            let base = classes + channel * 3;
+            let shift = channel * 8;
+            w[base] = (w[base] & !(15 << shift)) | (1 << shift);
+            w[base + 2] = 0b10_10_10;
+            w[classes + 15 + 2 * channel + 1] = 1 | (30 << 16);
+        }
+        let data = bytes(&w);
+        let clip = ClipView::parse(&data).unwrap();
+        let map: [u16; JOINTS] = core::array::from_fn(|i| (JOINTS - 1 - i) as u16);
+        let binding = ClipBindingRef::Mapped {
+            target_joint_count: JOINTS,
+            track_to_joint: &map,
+            missing_policy: MissingJointPolicy::Preserve,
+            coverage_mask: None,
+        };
+        let mut tr = [TrBlock8::IDENTITY; 5];
+        let mut sc = [ScaleBlock8::IDENTITY; 5];
+        let mut pose = LocalPoseMut::try_new(JOINTS, &mut tr, Some(&mut sc)).unwrap();
+        let mut sink = Sink([Transform::IDENTITY; JOINTS]);
+        let mut velocities = [JointVelocity::ZERO; JOINTS];
+        for frame in [0, 14, 15, 16, 19] {
+            let t = SampleTime::new(frame, 45789);
+            clip.sample_pose_writer(t, binding, None, &mut sink)
+                .unwrap();
+            clip.sample_pose(t, binding, None, &mut pose).unwrap();
+            for (i, &joint) in map.iter().enumerate() {
+                let expected = bits(clip.sample_joint(t, i, None).unwrap());
+                assert_eq!(bits(sink.0[joint as usize]), expected);
+                assert_eq!(bits(pose.as_ref().transform(joint as usize)), expected);
+            }
+            clip.sample_with_velocity(t, binding, None, &mut pose, &mut velocities[..])
+                .unwrap();
+            for (j, &transform) in sink.0.iter().enumerate() {
+                assert_eq!(bits(pose.as_ref().transform(j)), bits(transform));
+            }
+        }
+    }
+
+    #[test]
     fn physical_axes_and_segment_constants() {
         let data = bytes(&fixture(20, 4, false));
         let clip = ClipView::parse(&data).unwrap();
@@ -1264,6 +1308,84 @@ mod tests {
         );
     }
     #[test]
+    fn velocity_lengths_are_checked_before_either_output_changes() {
+        let data = bytes(&fixture(2, 4, true));
+        let clip = ClipView::parse(&data).unwrap();
+        let mut tr = [TrBlock8::IDENTITY; 5];
+        let mut sc = [ScaleBlock8::IDENTITY; 5];
+        let mut pose = LocalPoseMut::try_new(JOINTS, &mut tr, Some(&mut sc)).unwrap();
+        let mut v = [JointVelocity::ZERO; JOINTS + 1];
+        for actual in [JOINTS - 1, JOINTS + 1] {
+            let err = Err(SampleError::LengthMismatch {
+                expected: JOINTS,
+                actual,
+            });
+            assert_eq!(
+                clip.sample_with_velocity(
+                    SampleTime::ZERO,
+                    BINDING,
+                    None,
+                    &mut pose,
+                    &mut v[..actual]
+                ),
+                err
+            );
+            assert_eq!(
+                clip.sample_smoothed_velocity(SampleTime::ZERO, 1, BINDING, None, &mut v[..actual]),
+                err
+            );
+            assert_eq!(pose.as_ref().transform(0), Transform::IDENTITY);
+            assert_eq!(v, [JointVelocity::ZERO; JOINTS + 1]);
+        }
+    }
+
+    #[test]
+    fn raw_velocity_subtracts_in_binary64_before_division() {
+        let mut w = fixture(2, 4, false);
+        w[3] &= !LOOP_WRAP;
+        w[7] = 1;
+        let desc = w[22] as usize;
+        let translation_bit = w[w[desc + 5] as usize + ANIM.div_ceil(8)];
+        for (frame, x) in [-2e38f32, 2e38].into_iter().enumerate() {
+            let start = translation_bit + frame as u32 * w[desc + 2];
+            for i in 0..32 {
+                let bit = start + i;
+                let word = w[desc + 6] as usize + (bit / 32) as usize;
+                w[word] = (w[word] & !(1 << (bit % 32))) | (((x.to_bits() >> i) & 1) << (bit % 32));
+            }
+        }
+        let mut tr = [TrBlock8::IDENTITY; 5];
+        let mut sc = [ScaleBlock8::IDENTITY; 5];
+        let mut pose = LocalPoseMut::try_new(JOINTS, &mut tr, Some(&mut sc)).unwrap();
+        let mut v = [JointVelocity::ZERO; JOINTS];
+        for seconds in [2, 1] {
+            w[8] = seconds;
+            let data = bytes(&w);
+            let clip = ClipView::parse(&data).unwrap();
+            let expected = if seconds == 2 {
+                Ok(())
+            } else {
+                Err(SampleError::InvalidTime)
+            };
+            assert_eq!(
+                clip.sample_with_velocity(SampleTime::ZERO, BINDING, None, &mut pose, &mut v[..]),
+                expected
+            );
+            if seconds == 2 {
+                assert_eq!(v[0].linear.x, 2e38);
+            }
+            v.fill(JointVelocity::ZERO);
+            assert_eq!(
+                clip.sample_smoothed_velocity(SampleTime::ZERO, 1, BINDING, None, &mut v[..]),
+                expected
+            );
+            if seconds == 2 {
+                assert_eq!(v[0].linear.x, 2e38);
+            }
+        }
+    }
+
+    #[test]
     fn sparse_interval_analytic_and_smoothed_velocity() {
         let mut w = fixture(20, 4, false);
         w[3] &= !LOOP_WRAP;
@@ -1316,6 +1438,109 @@ mod tests {
             .unwrap();
         assert_eq!(v, [JointVelocity::ZERO; JOINTS]);
     }
+    #[test]
+    fn single_frame_root_fraction_is_independent_of_static_tracks() {
+        let mut w = fixture(1, 4, true);
+        w[7] = 1;
+        let root = w[26] as usize;
+        w[root + 1] = 4f32.to_bits();
+        let half = SampleTime::new(0, 32768);
+        for (wrap, step) in [(true, false), (true, true), (false, false)] {
+            w[root] = u32::from(step);
+            if !wrap {
+                w[3] &= !LOOP_WRAP;
+            }
+            let data = bytes(&w);
+            let clip = ClipView::parse(&data).unwrap();
+            let pair = resolve_sample_pair(clip.header(), |s| clip.segment_desc(s).unwrap(), half)
+                .unwrap();
+            assert_eq!(
+                (
+                    pair.seg0,
+                    pair.rank0,
+                    pair.local_frame0,
+                    pair.seg1,
+                    pair.rank1,
+                    pair.local_frame1,
+                    pair.frame_span,
+                    pair.alpha
+                ),
+                (0, 0, 0, 0, 0, 0, 0, 0.0)
+            );
+            assert_eq!(
+                clip.sample_scalar(half, 2),
+                clip.sample_scalar(SampleTime::ZERO, 2)
+            );
+            assert_eq!(
+                clip.sample_joint(half, 0, None),
+                clip.sample_joint(SampleTime::ZERO, 0, None)
+            );
+            let x = if wrap && !step { 2.0 } else { 0.0 };
+            assert_eq!(clip.sample_root(half).unwrap().0.x, x);
+            for tick in [-1, 1] {
+                let time =
+                    root_time_from_seconds_f64(clip.header(), f64::from(tick) * 0.5).unwrap();
+                assert_eq!(root_time_from_ticks(clip.header(), tick, 2), Ok(time));
+                let cycle = if wrap && tick < 0 { -1 } else { 0 };
+                assert_eq!(
+                    time,
+                    RootTime::new(cycle, if wrap { half } else { SampleTime::ZERO })
+                );
+                let delta = clip.sample_root_delta(RootTime::ZERO, time).unwrap();
+                assert_eq!(delta.translation, Vec3::X * (x + cycle as f32 * 4.0));
+            }
+        }
+    }
+
+    #[test]
+    fn root_relative_delta_retains_small_displacements_and_bounded_powers() {
+        let mut w = fixture(2, 4, true);
+        let root = w[26] as usize;
+        w[root + 1] = 0;
+        for p in [root + 12, root + 19] {
+            w[p] = 100_000f32.to_bits();
+            w[p + 5] = 0.5f32.to_bits();
+            w[p + 6] = 0.866_025_4f32.to_bits();
+        }
+        w[root + 20] = 0.001f32.to_bits();
+        let data = bytes(&w);
+        let clip = ClipView::parse(&data).unwrap();
+        let delta = |cycle| {
+            clip.sample_root_delta(RootTime::ZERO, RootTime::new(cycle, SampleTime::new(1, 0)))
+                .unwrap()
+        };
+        let same = delta(0);
+        assert_eq!(same, delta(1));
+        assert!(
+            math::vec3_length(same.translation - Vec3::new(0.000_866_025_4, 0.0005, 0.0)) < 1e-9
+        );
+
+        let mut w = fixture(1, 4, true);
+        let root = w[26] as usize;
+        w[root + 5] = core::f32::consts::FRAC_1_SQRT_2.to_bits();
+        w[root + 6] = w[root + 5];
+        w[root + 7] = 0;
+        let data = bytes(&w);
+        let clip = ClipView::parse(&data).unwrap();
+        for cycle in [1 << 20, 1 << 30, -(1 << 30)] {
+            let d = clip
+                .sample_root_delta(RootTime::ZERO, RootTime::new(cycle, SampleTime::ZERO))
+                .unwrap();
+            assert!(math::vec3_length(d.translation) < 1e-5);
+            assert_eq!(d.rotation.w.abs(), 1.0);
+        }
+        w[root + 1] = f32::MAX.to_bits();
+        w[root + 5] = 0;
+        w[root + 6] = 0;
+        w[root + 7] = 1f32.to_bits();
+        let data = bytes(&w);
+        let clip = ClipView::parse(&data).unwrap();
+        assert_eq!(
+            clip.sample_root_delta(RootTime::ZERO, RootTime::new(2, SampleTime::ZERO)),
+            Err(SampleError::InvalidTime)
+        );
+    }
+
     #[test]
     fn root_wrap_backward_step_and_signed_extremes() {
         let mut w = fixture(16, 4, true);

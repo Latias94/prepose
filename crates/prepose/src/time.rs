@@ -71,11 +71,9 @@ fn split(
             },
         )
     };
-    let time = if header.logical_frames == 1 {
-        SampleTime::ZERO
-    } else {
-        SampleTime::new((pos >> 16) as u32, pos as u16)
-    };
+    // Non-looping positions already clamp to zero for a one-frame clip.
+    // A looping frame retains its fraction for the root seam.
+    let time = SampleTime::new((pos >> 16) as u32, pos as u16);
     Ok(RootTime::new(cycle, time))
 }
 
@@ -185,7 +183,6 @@ pub fn root_time_from_seconds_f64(
 pub(crate) fn normalize_time(h: &ClipHeader, time: SampleTime) -> Result<SampleTime, SampleError> {
     match h.logical_frames {
         0 => Err(SampleError::EmptyClip),
-        1 => Ok(SampleTime::ZERO),
         n if h.is_loop_wrap() => Ok(SampleTime::new(time.frame % n, time.fraction)),
         n => Ok(time.min(SampleTime::new(n - 1, 0))),
     }

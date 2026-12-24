@@ -7,59 +7,96 @@ use crate::types::{RootMotionDelta, RootTime, SampleTime};
 use crate::wire::ClipView;
 use glam::{Quat, Vec3};
 
-// Reject unrepresentable displacements before a later rotation can multiply
-// an infinite component by zero. Unit quaternions are renormalized on composition.
-fn rigid(translation: Vec3, rotation: Quat) -> Result<RootMotionDelta, SampleError> {
-    if !translation.is_finite() {
-        return Err(SampleError::InvalidTime);
+#[derive(Clone, Copy, PartialEq)]
+struct Rigid64 {
+    t: [f64; 3],
+    q: [f64; 4],
+}
+
+fn conjugate([x, y, z, w]: [f64; 4]) -> [f64; 4] {
+    [-x, -y, -z, w]
+}
+
+fn rotate(q: [f64; 4], [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let v = math::quat_mul64(q, [x, y, z, 0.0]);
+    let [x, y, z, _] = math::quat_mul64(v, conjugate(q));
+    [x, y, z]
+}
+
+// Always subtract in the common frame before rotating the displacement.
+fn relative64(a: Rigid64, b: Rigid64) -> Rigid64 {
+    if a == b {
+        return Rigid64::IDENTITY;
     }
-    Ok(RootMotionDelta {
-        translation,
-        rotation: math::quat_safe_norm(rotation, Quat::IDENTITY),
-    })
-}
-fn compose(a: RootMotionDelta, b: RootMotionDelta) -> Result<RootMotionDelta, SampleError> {
-    rigid(
-        a.translation + math::quat_mul_vec3(a.rotation, b.translation),
-        math::quat_mul(a.rotation, b.rotation),
-    )
-}
-fn inverse(x: RootMotionDelta) -> Result<RootMotionDelta, SampleError> {
-    let q = x.rotation.conjugate();
-    rigid(math::quat_mul_vec3(q, -x.translation), q)
-}
-fn power(mut x: RootMotionDelta, n: i64) -> Result<RootMotionDelta, SampleError> {
-    if n < 0 {
-        x = inverse(x)?;
+    let diff = core::array::from_fn(|i| b.t[i] - a.t[i]);
+    let inv = conjugate(a.q);
+    Rigid64 {
+        t: rotate(inv, diff),
+        q: math::quat_unit64(math::quat_mul64(inv, b.q)),
     }
-    let mut steps = n.unsigned_abs();
-    let mut acc = RootMotionDelta::IDENTITY;
-    while steps != 0 {
-        if steps & 1 != 0 {
-            acc = compose(acc, x)?;
+}
+
+impl Rigid64 {
+    const IDENTITY: Self = Self {
+        t: [0.0; 3],
+        q: [0.0, 0.0, 0.0, 1.0],
+    };
+
+    fn compose(self, rhs: Self) -> Self {
+        let offset = rotate(self.q, rhs.t);
+        Self {
+            t: core::array::from_fn(|i| self.t[i] + offset[i]),
+            q: math::quat_unit64(math::quat_mul64(self.q, rhs.q)),
         }
-        steps >>= 1;
-        if steps != 0 {
-            x = compose(x, x)?;
+    }
+
+    fn power(mut self, n: i64) -> Self {
+        if n < 0 {
+            self = relative64(self, Self::IDENTITY);
+        }
+        let mut steps = n.unsigned_abs();
+        let mut acc = Self::IDENTITY;
+        while steps != 0 {
+            if steps & 1 != 0 {
+                acc = acc.compose(self);
+            }
+            steps >>= 1;
+            if steps != 0 {
+                self = self.compose(self);
+            }
+        }
+        acc
+    }
+
+    fn interpolate(self, rhs: Self, alpha: f32) -> Self {
+        let a = f64::from(alpha);
+        Self {
+            t: core::array::from_fn(|i| math::lerp_f64(self.t[i], rhs.t[i], a)),
+            q: math::quat_nlerp64(self.q, rhs.q, a),
         }
     }
-    Ok(acc)
+
+    fn narrow(self) -> Result<RootMotionDelta, SampleError> {
+        let translation = Vec3::from_array(self.t.map(|v| v as f32));
+        let rotation = Quat::from_array(self.q.map(|v| math::canonicalize_zero_f32(v as f32)));
+        if !translation.is_finite() || !rotation.is_finite() {
+            return Err(SampleError::InvalidTime);
+        }
+        Ok(RootMotionDelta {
+            translation,
+            rotation,
+        })
+    }
 }
 
 impl ClipView<'_> {
-    fn root_at(&self, p: usize) -> RootMotionDelta {
-        let q = Quat::from_xyzw(
-            self.float(p + 3),
-            self.float(p + 4),
-            self.float(p + 5),
-            self.float(p + 6),
-        );
-        RootMotionDelta {
-            translation: Vec3::new(self.float(p), self.float(p + 1), self.float(p + 2)),
-            rotation: math::quat_safe_norm(q, Quat::IDENTITY),
+    fn root_at(&self, p: usize) -> Rigid64 {
+        Rigid64 {
+            t: core::array::from_fn(|i| f64::from(self.float(p + i))),
+            q: math::quat_unit64(core::array::from_fn(|i| f64::from(self.float(p + 3 + i)))),
         }
     }
-    fn root_pose(&self, time: SampleTime) -> Result<RootMotionDelta, SampleError> {
+    fn root_pose(&self, time: SampleTime) -> Result<Rigid64, SampleError> {
         if !self.header.has_root_motion() {
             return Err(SampleError::NoRootMotion);
         }
@@ -72,19 +109,15 @@ impl ClipView<'_> {
         }
         // Across the seam the next sample is X(N) = X(0) * C in unwrapped SE(3).
         let b = if t.frame + 1 == self.header.logical_frames {
-            compose(self.root_at(base + 12), self.root_at(base + 1))?
+            self.root_at(base + 12).compose(self.root_at(base + 1))
         } else {
             self.root_at(p + 7)
         };
-        let alpha = t.alpha_f32();
-        Ok(RootMotionDelta {
-            translation: math::vec3_lerp(a.translation, b.translation, alpha),
-            rotation: math::quat_nlerp(a.rotation, b.rotation, alpha),
-        })
+        Ok(a.interpolate(b, t.alpha_f32()))
     }
     /// Sample root translation and unit rotation within the primary cycle.
     pub fn sample_root(&self, time: SampleTime) -> Result<(Vec3, Quat), SampleError> {
-        let pose = self.root_pose(time)?;
+        let pose = self.root_pose(time)?.narrow()?;
         Ok((pose.translation, pose.rotation))
     }
     /// Compute `R(from)^-1 * C^(to.cycle - from.cycle) * R(to)` in starting root axes,
@@ -102,22 +135,17 @@ impl ClipView<'_> {
             0
         };
         if cycles == 0 {
-            if a == b {
-                return Ok(RootMotionDelta::IDENTITY);
-            }
-            let q = a.rotation.conjugate();
-            return rigid(
-                math::quat_mul_vec3(q, b.translation - a.translation),
-                math::quat_mul(q, b.rotation),
-            );
+            return relative64(a, b).narrow();
         }
         let base = self.sections[5].offset_words as usize;
-        let x0_inv = inverse(self.root_at(base + 12))?;
-        let r_from = compose(x0_inv, a)?;
-        let r_to = compose(x0_inv, b)?;
-        let cycle = self.root_at(base + 1);
-        let step = compose(power(cycle, cycles)?, r_to)?;
-        compose(inverse(r_from)?, step)
+        let cycle = self.root_at(base + 1).power(cycles);
+        if cycle == Rigid64::IDENTITY {
+            return relative64(a, b).narrow();
+        }
+        let origin = self.root_at(base + 12);
+        let start = relative64(origin, a);
+        let end = cycle.compose(relative64(origin, b));
+        relative64(start, end).narrow()
     }
 }
 
@@ -127,6 +155,13 @@ mod tests {
     use crate::format::*;
     use crate::wire::ClipView;
     use alloc::vec::Vec;
+
+    fn compose(a: RootMotionDelta, b: RootMotionDelta) -> RootMotionDelta {
+        RootMotionDelta {
+            translation: a.translation + math::quat_mul_vec3(a.rotation, b.translation),
+            rotation: math::quat_safe_norm(math::quat_mul(a.rotation, b.rotation), Quat::IDENTITY),
+        }
+    }
 
     #[test]
     fn non_identity_origin_se3_seam_and_multi_cycle_delta() {
@@ -157,8 +192,8 @@ mod tests {
                 Quat::IDENTITY,
             ),
         };
-        let x1 = compose(x0, step1).unwrap();
-        let x_n = compose(x0, c).unwrap();
+        let x1 = compose(x0, step1);
+        let x_n = compose(x0, c);
 
         // Build minimal valid 2-frame looping clip with Root Motion only (0 joints).
         let sec3_off = FRONT_MATTER_WORDS as u32;
@@ -238,7 +273,7 @@ mod tests {
                 RootTime::new(0, SampleTime::new(1, 16384)),
             )
             .unwrap();
-        let roundtrip = compose(d_fwd, d_bwd).unwrap();
+        let roundtrip = compose(d_fwd, d_bwd);
         assert!(roundtrip.translation.length() < 1e-4);
         assert!((math::quat_dot(roundtrip.rotation, Quat::IDENTITY).abs() - 1.0).abs() < 1e-5);
     }

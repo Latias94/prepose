@@ -1,5 +1,6 @@
 //! Stateless pose, single-joint and parent-frame velocity decompression.
 
+use crate::binding::{check_mapping, with_joint_bitmap};
 use crate::error::SampleError;
 use crate::format::*;
 use crate::math;
@@ -8,7 +9,7 @@ use crate::types::{
     ClipBindingRef, JointVelocity, LocalPoseMut, LocalPoseRef, MissingJointPolicy, PoseWriter,
     SampleTime, Transform, VelocityWriter,
 };
-use crate::wire::{ClipView, TrackInfo};
+use crate::wire::{Channel, ClipView, TrackInfo};
 use glam::{Quat, Vec3};
 
 #[derive(Copy, Clone)]
@@ -38,6 +39,7 @@ impl Frame {
     pub(crate) fn format(self, clip: &ClipView<'_>, index: usize) -> u8 {
         clip.byte(self.desc.format_words_offset as usize * 4 + index)
     }
+    #[inline(always)]
     fn bits(self, clip: &ClipView<'_>, bit: u32, width: u32) -> u32 {
         read_lsb_bits(
             clip.bytes,
@@ -48,7 +50,7 @@ impl Frame {
         )
         .unwrap()
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn component(self, clip: &ClipView<'_>, field: Field, i: usize, axis: usize) -> f32 {
         let slot = self.desc.range_words_offset as usize * 4 + field.slot;
         let normalized = match field.width {
@@ -79,39 +81,13 @@ impl Frame {
         )
     }
 
-    // Prefix offsets are global to the frame, but groups restart for each channel.
-    fn field(self, clip: &ClipView<'_>, channel: usize, rank: usize) -> (Field, DroppedAxis) {
-        let channels = clip.transform_channels();
-        let c = channels[channel];
-        let mut first = 0;
-        let mut prefix = self.desc.prefix_words_offset as usize;
-        let mut range = clip.sections[2].offset_words as usize;
-        for prior in &channels[..channel] {
-            first += prior.count;
-            prefix += prior.count.div_ceil(8);
-            range += 2 * prior.count * (prior.components + usize::from(prior.rotation));
-        }
-        let mut bit = clip.word(prefix + rank / 8);
+    // Random access starts at the nearest eight-track bit prefix.
+    fn field(self, clip: &ClipView<'_>, layout: Layout, rank: usize) -> (Field, DroppedAxis) {
+        let mut bit = clip.word(self.desc.prefix_words_offset as usize + layout.prefix + rank / 8);
         for i in (rank & !7)..rank {
-            bit += format_byte_bits(
-                self.format(clip, first + i),
-                c.rotation,
-                c.components as u32,
-                true,
-            )
-            .unwrap();
+            bit += layout.bits(self.format(clip, layout.first + i));
         }
-        let format = self.format(clip, first + rank);
-        let axes = c.components + usize::from(c.rotation);
-        let field = Field {
-            width: format & 31,
-            bit,
-            slot: 6 * first + 2 * c.components * rank,
-            components: c.components,
-            range: range + 2 * axes * rank,
-            axes,
-        };
-        (field, DroppedAxis::from_u8(format >> 5).unwrap())
+        layout.field(self.format(clip, layout.first + rank), rank, bit)
     }
     fn rotation(self, clip: &ClipView<'_>, (field, axis): (Field, DroppedAxis)) -> Quat {
         if field.width == WIDTH_QUAT_F32 {
@@ -124,6 +100,7 @@ impl Frame {
             axis,
         )
     }
+    #[inline(always)]
     fn vector(self, clip: &ClipView<'_>, field: Field) -> Vec3 {
         if field.components == 1 {
             Vec3::splat(self.component(clip, field, 0, 0))
@@ -133,12 +110,148 @@ impl Frame {
     }
 }
 
+// Prefix offsets are global to a frame, but groups restart for each channel.
+#[derive(Clone, Copy)]
+struct Layout {
+    channel: Channel,
+    first: usize,
+    prefix: usize,
+    range: usize,
+}
+
+impl Layout {
+    fn channels(clip: &ClipView<'_>) -> [Self; 3] {
+        let (mut first, mut prefix, mut range) = (0, 0, clip.sections[2].offset_words as usize);
+        clip.transform_channels().map(|channel| {
+            let layout = Self {
+                channel,
+                first,
+                prefix,
+                range,
+            };
+            first += channel.count;
+            prefix += channel.count.div_ceil(8);
+            range += 2 * channel.count * (channel.components + usize::from(channel.rotation));
+            layout
+        })
+    }
+
+    #[inline(always)]
+    fn bits(self, format: u8) -> u32 {
+        format_byte_bits(
+            format,
+            self.channel.rotation,
+            self.channel.components as u32,
+            true,
+        )
+        .unwrap()
+    }
+
+    fn field(self, format: u8, rank: usize, bit: u32) -> (Field, DroppedAxis) {
+        let components = self.channel.components;
+        let axes = components + usize::from(self.channel.rotation);
+        let field = Field {
+            width: format & 31,
+            bit,
+            // Only scale, the final channel, may use fewer than three components.
+            slot: 6 * self.first + 2 * components * rank,
+            components,
+            range: self.range + 2 * axes * rank,
+            axes,
+        };
+        (field, DroppedAxis::from_u8(format >> 5).unwrap())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Interval {
     left: Frame,
     right: Frame,
     alpha: f32,
     dt: f32,
+}
+
+// One cursor per R/T/S stream. Both endpoints advance even on STEP tracks,
+// since later tracks can interpolate across a segment boundary.
+struct StreamCursor {
+    layout: Layout,
+    classes: usize,
+    steps: usize,
+    const_rank: usize,
+    anim_rank: usize,
+    left_bit: u32,
+    right_bit: u32,
+}
+
+impl StreamCursor {
+    fn channels(clip: &ClipView<'_>, interval: Interval) -> [Self; 3] {
+        let n = clip.header.joint_count as usize;
+        let base = clip.sections[0].offset_words as usize;
+        let cw = n.div_ceil(16);
+        let layouts = Layout::channels(clip);
+        core::array::from_fn(|i| {
+            let layout = layouts[i];
+            let start = |frame: Frame| {
+                if layout.channel.count == 0 {
+                    0
+                } else {
+                    clip.word(frame.desc.prefix_words_offset as usize + layout.prefix)
+                }
+            };
+            Self {
+                layout,
+                classes: base + i * cw,
+                steps: base + 3 * cw + i * n.div_ceil(32),
+                const_rank: 0,
+                anim_rank: 0,
+                left_bit: start(interval.left),
+                right_bit: start(interval.right),
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn next(&mut self, clip: &ClipView<'_>, i: usize) -> TrackInfo {
+        let code = clip.word(self.classes + i / 16) >> (2 * (i % 16));
+        let class = SubTrackClass::from_u8((code & 3) as u8).unwrap();
+        let rank = match class {
+            SubTrackClass::Default => 0,
+            SubTrackClass::Constant => {
+                self.const_rank += 1;
+                self.const_rank - 1
+            }
+            SubTrackClass::Animated => {
+                self.anim_rank += 1;
+                self.anim_rank - 1
+            }
+        };
+        let step = clip.word(self.steps + i / 32) & (1 << (i % 32)) != 0;
+        TrackInfo { class, rank, step }
+    }
+
+    #[inline(always)]
+    fn fields(
+        &mut self,
+        clip: &ClipView<'_>,
+        interval: Interval,
+        rank: usize,
+    ) -> [(Field, DroppedAxis); 2] {
+        let layout = self.layout;
+        let advance = |frame: Frame, bit: &mut u32| {
+            let format = frame.format(clip, layout.first + rank);
+            let field = layout.field(format, rank, *bit);
+            *bit += layout.bits(format);
+            field
+        };
+        let left = advance(interval.left, &mut self.left_bit);
+        let right =
+            if interval.left.desc.format_words_offset == interval.right.desc.format_words_offset {
+                left
+            } else {
+                advance(interval.right, &mut self.right_bit)
+            };
+        [left, right]
+    }
 }
 
 impl ClipView<'_> {
@@ -168,16 +281,42 @@ impl ClipView<'_> {
             Vec3::new(self.float(p), self.float(p + 1), self.float(p + 2))
         }
     }
-    fn decode_joint<const VELOCITY: bool>(
+    fn decode_joint(
         &self,
         interval: Interval,
         j: usize,
         rest: Option<Transform>,
+    ) -> Result<Transform, SampleError> {
+        let tracks = [
+            self.rot_track_info(j),
+            self.trans_track_info(j),
+            self.scale_track_info(j),
+        ];
+        let layouts = Layout::channels(self);
+        let (pose, _) = self.decode_tracks::<false>(interval, tracks, rest, |channel, rank| {
+            let layout = layouts[channel];
+            let a = interval.left.field(self, layout, rank);
+            let b = if tracks[channel].step
+                || interval.left.desc.format_words_offset == interval.right.desc.format_words_offset
+            {
+                a
+            } else {
+                interval.right.field(self, layout, rank)
+            };
+            [a, b]
+        })?;
+        Ok(pose)
+    }
+
+    #[inline(always)]
+    fn decode_tracks<const VELOCITY: bool>(
+        &self,
+        interval: Interval,
+        [r, t, s]: [TrackInfo; 3],
+        rest: Option<Transform>,
+        mut fields: impl FnMut(usize, usize) -> [(Field, DroppedAxis); 2],
     ) -> Result<(Transform, JointVelocity), SampleError> {
         use SubTrackClass::*;
-        let r = self.rot_track_info(j);
-        let t = self.trans_track_info(j);
-        let s = self.scale_track_info(j);
         let defaults = if self.header.default_pose_source == DefaultPoseSource::SkeletonBindPose
             && (r.class == Default || t.class == Default || s.class == Default)
         {
@@ -196,16 +335,6 @@ impl ClipView<'_> {
             alpha,
             dt,
         } = interval;
-        // Within a segment, both ranks share the same format and frame prefix.
-        let right_field = |channel, rank, field| {
-            if left.desc.format_words_offset == right.desc.format_words_offset
-                && left.desc.prefix_words_offset == right.desc.prefix_words_offset
-            {
-                field
-            } else {
-                right.field(self, channel, rank)
-            }
-        };
         let rotation = match r.class {
             Default => defaults.rotation,
             Constant => {
@@ -214,12 +343,12 @@ impl ClipView<'_> {
                 math::quat_reconstruct_dropped(kept, DroppedAxis::from_u8(code as u8).unwrap())
             }
             Animated => {
-                let field = left.field(self, 0, r.rank);
+                let [field, next] = fields(0, r.rank);
                 let a = left.rotation(self, field);
                 if r.step || dt == 0.0 {
                     a
                 } else {
-                    let b = right.rotation(self, right_field(0, r.rank, field));
+                    let b = right.rotation(self, next);
                     if VELOCITY {
                         let (q, omega) = math::quat_nlerp_with_angular_velocity(a, b, alpha, dt);
                         velocity.angular = omega;
@@ -235,14 +364,14 @@ impl ClipView<'_> {
                 Default => default,
                 Constant => self.constant_vec(base + k * info.rank, k),
                 Animated => {
-                    let field = left.field(self, channel, info.rank);
+                    let [field, next] = fields(channel, info.rank);
                     let a = left.vector(self, field.0);
                     if info.step || dt == 0.0 {
                         a
                     } else {
-                        let b = right.vector(self, right_field(channel, info.rank, field).0);
+                        let b = right.vector(self, next.0);
                         if VELOCITY && channel == 1 {
-                            velocity.linear = (b - a) / dt;
+                            velocity.linear = linear_velocity(a, b, dt);
                         }
                         math::vec3_lerp(a, b, alpha)
                     }
@@ -251,6 +380,9 @@ impl ClipView<'_> {
         };
         let translation = vector(t, 1, translations, 3, defaults.translation);
         let scale = vector(s, 2, scales, self.header.scale_components(), defaults.scale);
+        if VELOCITY {
+            check_velocity(velocity)?;
+        }
         Ok((Transform::new(translation, rotation, scale), velocity))
     }
 
@@ -269,9 +401,7 @@ impl ClipView<'_> {
                 len,
             });
         }
-        Ok(self
-            .decode_joint::<false>(interval, track_index, default_transform)?
-            .0)
+        self.decode_joint(interval, track_index, default_transform)
     }
 
     // Centralize mapping so all sinks see the same target indices and missing joints.
@@ -311,31 +441,27 @@ impl ClipView<'_> {
                 if track_to_joint.len() != n || coverage_mask.is_some_and(|m| m.len() != target) {
                     return Err(SampleError::IncompatibleBinding);
                 }
-                let mut seen = [0u64; 1024];
-                for &id in track_to_joint {
-                    let j = id as usize;
-                    let bit = 1 << (j % 64);
-                    if j >= target || seen[j / 64] & bit != 0 {
-                        return Err(SampleError::IncompatibleBinding);
-                    }
-                    seen[j / 64] |= bit;
-                }
-                if missing_policy != MissingJointPolicy::Preserve && target > n {
-                    for j in 0..target {
-                        if seen[j / 64] & (1 << (j % 64)) != 0 {
-                            continue;
-                        }
-                        let fill = match missing_policy {
-                            MissingJointPolicy::FillRest => {
-                                rest.ok_or(SampleError::MissingRestPose)?.transform(j)
+                with_joint_bitmap(target, |seen| {
+                    check_mapping(track_to_joint, target, seen)
+                        .map_err(|_| SampleError::IncompatibleBinding)?;
+                    if missing_policy != MissingJointPolicy::Preserve && target > n {
+                        for j in 0..target {
+                            if seen[j / 64] & (1 << (j % 64)) != 0 {
+                                continue;
                             }
-                            MissingJointPolicy::ZeroWeightMask
-                            | MissingJointPolicy::IdentityAdditive => Transform::IDENTITY,
-                            MissingJointPolicy::Preserve => continue,
-                        };
-                        visit(j, None, Some(fill))?;
+                            let fill = match missing_policy {
+                                MissingJointPolicy::FillRest => {
+                                    rest.ok_or(SampleError::MissingRestPose)?.transform(j)
+                                }
+                                MissingJointPolicy::ZeroWeightMask
+                                | MissingJointPolicy::IdentityAdditive => Transform::IDENTITY,
+                                MissingJointPolicy::Preserve => continue,
+                            };
+                            visit(j, None, Some(fill))?;
+                        }
                     }
-                }
+                    Ok(())
+                })?;
                 for (i, &id) in track_to_joint.iter().enumerate() {
                     let j = id as usize;
                     visit(j, Some(i), default(j))?;
@@ -352,9 +478,16 @@ impl ClipView<'_> {
         mut emit: impl FnMut(usize, Transform, JointVelocity) -> Result<(), SampleError>,
     ) -> Result<(), SampleError> {
         let interval = self.interval(time)?;
+        let mut streams = StreamCursor::channels(self, interval);
         self.visit_binding(binding, rest, |j, track, default| {
             let (pose, velocity) = match track {
-                Some(i) => self.decode_joint::<VELOCITY>(interval, i, default)?,
+                Some(i) => {
+                    // Binding reorders destinations only. Clip tracks always arrive in order.
+                    let tracks = streams.each_mut().map(|cursor| cursor.next(self, i));
+                    self.decode_tracks::<VELOCITY>(interval, tracks, default, |channel, rank| {
+                        streams[channel].fields(self, interval, rank)
+                    })?
+                }
                 None => (default.unwrap_or_default(), JointVelocity::ZERO),
             };
             emit(j, pose, velocity)
@@ -427,6 +560,7 @@ impl ClipView<'_> {
         out: &mut LocalPoseMut<'_>,
         velocities: &mut V,
     ) -> Result<(), SampleError> {
+        check_velocity_len(velocities, target_count(binding))?;
         self.write_pose::<true>(time, binding, rest_pose, out, |j, v| {
             velocities.write_velocity(j, v)
         })
@@ -442,6 +576,7 @@ impl ClipView<'_> {
         rest_pose: Option<LocalPoseRef<'_>>,
         velocities: &mut V,
     ) -> Result<(), SampleError> {
+        check_velocity_len(velocities, target_count(binding))?;
         if window_ticks == 0 {
             return Err(SampleError::InvalidTime);
         }
@@ -462,20 +597,21 @@ impl ClipView<'_> {
         self.visit_binding(binding, rest_pose, |j, track, default| {
             let mut velocity = JointVelocity::ZERO;
             if let Some(i) = track.filter(|_| dt > 0.0 && self.header.logical_frames > 1) {
-                let x = self.decode_joint::<false>(left, i, default)?.0;
-                let y = self.decode_joint::<false>(right, i, default)?.0;
+                let x = self.decode_joint(left, i, default)?;
+                let y = self.decode_joint(right, i, default)?;
                 if !self.trans_track_info(i).step {
-                    velocity.linear = (y.translation - x.translation) / dt;
+                    velocity.linear = linear_velocity(x.translation, y.translation, dt);
                 }
                 let r = self.rot_track_info(i);
                 if r.class == SubTrackClass::Animated && !r.step {
-                    let q = self.decode_joint::<false>(center, i, default)?.0.rotation;
+                    let q = self.decode_joint(center, i, default)?.rotation;
                     let align = |v: Quat| if math::quat_dot(q, v) < 0.0 { -v } else { v };
                     let dq = align(y.rotation) - align(x.rotation);
                     let omega = math::quat_mul(dq, q.conjugate());
                     velocity.angular = Vec3::new(omega.x, omega.y, omega.z) * (2.0 / dt);
                 }
             }
+            check_velocity(velocity)?;
             velocities.write_velocity(j, velocity);
             Ok(())
         })
@@ -489,4 +625,28 @@ fn target_count(binding: ClipBindingRef<'_>) -> usize {
             target_joint_count, ..
         } => target_joint_count,
     }
+}
+
+fn check_velocity_len(
+    writer: &(impl VelocityWriter + ?Sized),
+    expected: usize,
+) -> Result<(), SampleError> {
+    if let Some(actual) = writer.expected_len() {
+        if actual != expected {
+            return Err(SampleError::LengthMismatch { expected, actual });
+        }
+    }
+    Ok(())
+}
+
+fn linear_velocity(a: Vec3, b: Vec3, dt: f32) -> Vec3 {
+    let diff = |x: f32, y: f32| ((f64::from(y) - f64::from(x)) / f64::from(dt)) as f32;
+    Vec3::new(diff(a.x, b.x), diff(a.y, b.y), diff(a.z, b.z))
+}
+
+fn check_velocity(v: JointVelocity) -> Result<(), SampleError> {
+    if !v.linear.is_finite() || !v.angular.is_finite() {
+        return Err(SampleError::InvalidTime);
+    }
+    Ok(())
 }

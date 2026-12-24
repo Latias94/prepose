@@ -118,7 +118,7 @@ pub enum SampleError {
         /// Actual length provided.
         actual: usize,
     },
-    /// Non-finite or invalid time argument (e.g., `NaN`, `Inf`, zero `ticks_per_sec`).
+    /// Invalid time argument or a root displacement or velocity outside the finite `f32` range.
     InvalidTime,
     /// Clip has no root motion section.
     NoRootMotion,
@@ -187,6 +187,11 @@ pub enum BindError {
     },
     /// Two clip tracks mapped to the same target skeleton joint.
     DuplicateTargetJoint(u16),
+    /// Coverage is negative, non-finite, or inconsistent with the missing-joint policy.
+    InvalidCoverageMask {
+        /// Target joint index in the coverage mask.
+        joint: usize,
+    },
     /// Target skeleton joint count exceeds `MAX_JOINTS`.
     TooManyJoints(usize),
 }
@@ -216,6 +221,9 @@ impl fmt::Display for BindError {
             ),
             Self::DuplicateTargetJoint(joint) => {
                 write!(f, "multiple clip tracks mapped to target joint {joint}")
+            }
+            Self::InvalidCoverageMask { joint } => {
+                write!(f, "invalid coverage mask at joint {joint}")
             }
             Self::TooManyJoints(len) => write!(f, "skeleton joint count {len} exceeds MAX_JOINTS"),
         }
