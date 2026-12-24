@@ -562,11 +562,13 @@ name = "prepose-bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytemuck",
  "criterion",
  "glam",
  "prepose",
  "prepose-cook",
  "proptest",
+ "serde_json",
  "verim",
 ]
 
