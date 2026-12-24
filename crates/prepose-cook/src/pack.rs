@@ -228,13 +228,19 @@ fn scalars(src: &SourceClip, plan: &Plan, out: &mut Vec<u32>) {
     out[start] = pair(n, c);
     out[start + 1] = pair(a, mixed);
     out[start + 2] = meta as u32;
-    out[start + 3] = out.len() as u32;
-    constants(tracks, out);
-    out[start + 4] = out.len() as u32;
-    ranges(tracks, &plan.segments, base, out);
-    let dir = reserve(out, src.segments() * SEGMENT_DESC_WORDS);
-    out[start + 5] = dir as u32;
-    payload(src, plan, dir, Some(&modes), out);
+    if c > 0 {
+        out[start + 3] = out.len() as u32;
+        constants(tracks, out);
+    }
+    if a > 0 {
+        out[start + 4] = out.len() as u32;
+        ranges(tracks, &plan.segments, base, out);
+        if src.segments() > 0 {
+            let dir = reserve(out, src.segments() * SEGMENT_DESC_WORDS);
+            out[start + 5] = dir as u32;
+            payload(src, plan, dir, Some(&modes), out);
+        }
+    }
     finish(out, SectionId::ScalarCurves, start);
 }
 fn header(src: &SourceClip, plan: &Plan, out: &mut [u32]) {

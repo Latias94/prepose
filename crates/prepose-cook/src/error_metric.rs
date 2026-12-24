@@ -134,34 +134,59 @@ pub(crate) fn reference(b: &preprocess::Bone, t: usize) -> Transform {
         )
     }
 }
-// In compensated mode the child receives the rigid parent frame. The shell
-// still sees the joint's own scale. Both maps compose without matrix inversion.
+// In compensated mode (Maya `segmentScaleCompensate`), a child's local
+// translation is scaled by its direct parent's local scale (so limbs stay
+// attached), while child orientation and scale compose against the parent's
+// rigid frame without inheriting parent shear.
 #[derive(Clone, Copy)]
 struct Maps {
     shell: Affine,
     child: Affine,
+    local_scale: [f64; 3],
 }
-fn compose(parent: Affine, x: Transform, mode: ScaleInheritance) -> Maps {
+impl Maps {
+    const IDENTITY: Self = Self {
+        shell: Affine::IDENTITY,
+        child: Affine::IDENTITY,
+        local_scale: [1.0; 3],
+    };
+}
+fn compose(parent: Maps, x: Transform, mode: ScaleInheritance) -> Maps {
+    let local_scale = x.scale.to_array().map(f64::from);
+    let t_local = if mode == ScaleInheritance::IgnoreParentScale {
+        let t = Point::from(x.translation);
+        Point([
+            t.0[0] * parent.local_scale[0],
+            t.0[1] * parent.local_scale[1],
+            t.0[2] * parent.local_scale[2],
+        ])
+    } else {
+        Point::from(x.translation)
+    };
     let rigid = Affine {
-        translation: Point::from(x.translation),
+        translation: t_local,
         ..Affine::rotation(x.rotation.to_array().map(f64::from))
     };
     let mut scaled = rigid;
-    for (v, s) in scaled.columns.iter_mut().zip(x.scale.to_array()) {
-        *v = *v * s as f64;
+    for (v, s) in scaled.columns.iter_mut().zip(local_scale) {
+        *v = *v * s;
     }
-    let shell = parent.concat(scaled);
+    let shell = parent.child.concat(scaled);
     let child = if mode == ScaleInheritance::FullAffine {
         shell
     } else {
-        parent.concat(rigid)
+        parent.child.concat(rigid)
     };
-    Maps { shell, child }
+    Maps {
+        shell,
+        child,
+        local_scale,
+    }
 }
 fn forward(src: &SourceClip, mut sample: impl FnMut(usize) -> Transform) -> Vec<Maps> {
     let mut world: Vec<Maps> = Vec::with_capacity(src.bones.len());
     for (j, b) in src.bones.iter().enumerate() {
-        let parent = b.parent.map_or(Affine::IDENTITY, |p| world[p].child);
+        let parent = b.parent.map_or(Maps::IDENTITY, |p| world[p]);
         world.push(compose(parent, sample(j), src.config.scale_inheritance));
     }
     world
@@ -253,21 +278,25 @@ impl<'a> Grid<'a> {
             nodes.extend(self.src.bones[b].children.iter().map(|&c| (c, i)));
             i += 1;
         }
-        let mut relative = Vec::with_capacity(nodes.len() * self.world.len());
         let mode = self.src.config.scale_inheritance;
-        for (t, _) in self.world.iter().enumerate() {
-            let base = relative.len();
-            relative.push(Maps {
-                shell: Affine::IDENTITY,
-                child: Affine::IDENTITY,
-            });
-            for &(d, p) in &nodes[1..] {
-                relative.push(compose(relative[base + p].child, self.locals[d][t], mode));
+        let mut relative = Vec::with_capacity(if mode == ScaleInheritance::FullAffine {
+            nodes.len() * self.world.len()
+        } else {
+            0
+        });
+        if mode == ScaleInheritance::FullAffine {
+            for (t, _) in self.world.iter().enumerate() {
+                let base = relative.len();
+                relative.push(Maps::IDENTITY);
+                for &(d, p) in &nodes[1..] {
+                    relative.push(compose(relative[base + p], self.locals[d][t], mode));
+                }
             }
         }
         Cache {
             src: self.src,
             world: &self.world,
+            locals: &self.locals,
             nodes,
             relative,
         }
@@ -276,6 +305,7 @@ impl<'a> Grid<'a> {
 pub(crate) struct Cache<'a> {
     src: &'a SourceClip<'a>,
     world: &'a [Vec<Maps>],
+    locals: &'a [Vec<Transform>],
     nodes: Vec<(usize, usize)>,
     relative: Vec<Maps>,
 }
@@ -283,19 +313,38 @@ impl Cache<'_> {
     pub fn ratio(&self, mut local: impl FnMut(usize) -> Transform) -> f64 {
         let mut rho = 0_f64;
         let b = &self.src.bones[self.nodes[0].0];
+        let mode = self.src.config.scale_inheritance;
+        let mut sub_maps = if mode == ScaleInheritance::IgnoreParentScale {
+            vec![Maps::IDENTITY; self.nodes.len()]
+        } else {
+            Vec::new()
+        };
         for (t, world) in self.world.iter().enumerate() {
-            let parent = b.parent.map_or(Affine::IDENTITY, |p| world[p].child);
-            let candidate = compose(parent, local(t), self.src.config.scale_inheritance);
-            for (idx, &(j, _)) in self.nodes.iter().enumerate() {
-                let joint = &self.src.bones[j];
-                let model = if idx == 0 {
-                    candidate.shell
-                } else {
-                    candidate
-                        .child
-                        .concat(self.relative[t * self.nodes.len() + idx].shell)
-                };
-                rho = rho.max(error(world[j].shell, model, joint.shell) / joint.tolerance);
+            let parent = b.parent.map_or(Maps::IDENTITY, |p| world[p]);
+            let candidate = compose(parent, local(t), mode);
+            if mode == ScaleInheritance::FullAffine {
+                for (idx, &(j, _)) in self.nodes.iter().enumerate() {
+                    let joint = &self.src.bones[j];
+                    let model = if idx == 0 {
+                        candidate.shell
+                    } else {
+                        candidate
+                            .child
+                            .concat(self.relative[t * self.nodes.len() + idx].shell)
+                    };
+                    rho = rho.max(error(world[j].shell, model, joint.shell) / joint.tolerance);
+                }
+            } else {
+                sub_maps[0] = candidate;
+                for (idx, &(j, p)) in self.nodes.iter().enumerate() {
+                    if idx > 0 {
+                        sub_maps[idx] = compose(sub_maps[p], self.locals[j][t], mode);
+                    }
+                    let joint = &self.src.bones[j];
+                    rho = rho.max(
+                        error(world[j].shell, sub_maps[idx].shell, joint.shell) / joint.tolerance,
+                    );
+                }
             }
         }
         rho

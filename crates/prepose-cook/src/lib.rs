@@ -564,13 +564,16 @@ mod tests {
         assert!(r.max_bone_error_m <= 1e-5);
     }
     #[test]
-    fn compensated_fk_removes_scale_from_parent_frame() {
-        let (sk, mut clip) = rig(2);
+    fn compensated_fk_removes_parent_shear_while_preserving_offset() {
+        let (sk, mut clip) = rig(3);
+        let turn = Quat::from_xyzw(0.0, 0.0, 0.6, 0.8);
         clip.joints[0].scale = Some(Uniform(vec![Vec3::new(3., 1., 0.5)]));
         clip.joints[1].translation = Some(Uniform(vec![Vec3::X]));
-        for (mode, x) in [
-            (ScaleInheritance::FullAffine, 3.),
-            (ScaleInheritance::IgnoreParentScale, 1.),
+        clip.joints[1].rotation = Some(Uniform(vec![turn]));
+        clip.joints[2].translation = Some(Uniform(vec![Vec3::X]));
+        for (mode, expected_child2_x) in [
+            (ScaleInheritance::FullAffine, 3.0 + 3.0 * 0.28),
+            (ScaleInheritance::IgnoreParentScale, 3.0 + 0.28),
         ] {
             let cfg = CookConfig {
                 scale_inheritance: mode,
@@ -578,7 +581,10 @@ mod tests {
             };
             let src = preprocess::prepare(&sk, &clip, &cfg).unwrap();
             let models = error_metric::fk(&src, |j| src.bones[j].samples[0]);
-            assert_eq!(error_metric::extent(models[1], 0.).0.0, [x, 0., 0.]);
+            // Direct child stays attached at scaled parent offset (3, 0, 0) in both modes:
+            assert!((error_metric::extent(models[1], 0.).0.0[0] - 3.0).abs() < 1e-6);
+            // Grandchild offset along rotated child X sees parent scale ONLY in FullAffine:
+            assert!((error_metric::extent(models[2], 0.).0.0[0] - expected_child2_x).abs() < 1e-5);
         }
     }
 }
