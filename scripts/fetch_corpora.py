@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 RAW = "https://raw.githubusercontent.com"
@@ -76,6 +77,8 @@ def verify(data: bytes, expected: str) -> None:
 
 def fetch(directory: Path, name: str, url: str, expected: str) -> None:
     path = directory / name
+    if path.is_symlink():
+        raise ValueError(f"Refusing corpus symlink {path}")
     if path.exists():
         verify(path.read_bytes(), expected)
         print(f"Verified existing {path}")
@@ -98,7 +101,23 @@ def self_test() -> None:
         assert len(url.split("/")[5]) == 40 and license_text and notice.startswith(RAW)
         assert (pack == "bvh") == name.endswith(".bvh")
     assert sum(n.endswith(".bvh") for n in DIGESTS) >= 15
-    verify(b"abc", hashlib.sha256(b"abc").hexdigest())
+    digest = hashlib.sha256(b"abc").hexdigest()
+    verify(b"abc", digest)
+    with TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        target = directory / "source"
+        target.write_bytes(b"abc")
+        link = directory / "linked.bin"
+        link.symlink_to(target)
+        for dangling in (False, True):
+            if dangling:
+                target.unlink()
+            try:
+                fetch(directory, link.name, "", digest)
+            except ValueError as error:
+                assert "symlink" in str(error)
+            else:
+                raise AssertionError("Corpus symlink accepted")
     try:
         verify(b"corrupt", DIGESTS["Fox.glb"])
     except ValueError:

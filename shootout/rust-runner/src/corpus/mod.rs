@@ -116,7 +116,10 @@ fn bake_units(rig: &mut Rig, keys: &mut [Transform]) {
             units[parent as usize]
         };
         let s = t.scale.x;
-        let factor = if s > 0. && !(0.1..=10.).contains(&s) && t.scale == Vec3::splat(s) {
+        let uniform = t.scale.is_finite()
+            && t.scale.min_element() > 0.
+            && (t.scale - Vec3::splat(s)).abs().max_element() <= 1e-5 * s;
+        let factor = if uniform && !(0.1..=10.).contains(&s) {
             s
         } else {
             1.
@@ -296,4 +299,33 @@ pub fn import(root: &Path, out: &Path, limit: usize) -> Result<()> {
         serde_json::to_vec_pretty(&export.manifest)?,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unit_baking_uses_relative_scale_tolerance() {
+    for (s, ratio, bake) in [
+        (100., 1.000005, true),
+        (0.01, 1.0001, false),
+        (100., -1., false),
+    ] {
+        let mut rig = Rig::default();
+        let mut root = Transform::IDENTITY;
+        root.scale = Vec3::new(s, s * ratio, s);
+        rig.push("root", NO_PARENT, root).unwrap();
+        rig.push(
+            "tip",
+            0,
+            Transform {
+                translation: Vec3::Y,
+                ..Transform::IDENTITY
+            },
+        )
+        .unwrap();
+        let mut keys = rig.rest.clone();
+        bake_units(&mut rig, &mut keys);
+        assert_eq!(keys[1].translation.y, if bake { s } else { 1. });
+        assert_eq!(rig.rest[0].scale.x, if bake { 1. } else { s });
+        assert!((rig.rest[0].scale.y * keys[1].translation.y - root.scale.y).abs() <= 1e-6 * s);
+    }
 }

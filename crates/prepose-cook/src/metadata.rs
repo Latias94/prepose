@@ -7,14 +7,44 @@ use prepose::format::tlv_tag;
 type Sphere = (Point, f64);
 
 /// Resolve the full packed clip before computing any inter-segment interval.
-/// Each worker retains one segment of probes plus the adjacent frame.
+/// The sampled envelope includes quarter-frame probes and a sagitta margin.
+/// It is not an analytical interval bound for arbitrary transform hierarchies.
 pub(crate) fn fill_bounds(src: &SourceClip, bytes: &mut [u8]) -> Result<()> {
+    fill_combined_bounds(src, bytes, None)
+}
+
+pub(crate) fn fill_combined_bounds(
+    src: &SourceClip,
+    bytes: &mut [u8],
+    dense: Option<prepose::ClipView<'_>>,
+) -> Result<()> {
     let clip = verify::parse(src, bytes, false)?;
     let (offset, _) = clip
         .find_tlv(tlv_tag::BNDS)
         .ok_or(CookError::Verification)?;
     let mut bounds = vec![[0.; 4]; src.segments()];
     measure_bounds(src, &clip, &mut bounds)?;
+    if let Some(dense) = dense {
+        for (i, hot) in bounds.iter_mut().enumerate() {
+            let full = dense
+                .segment_bounds(i as u32)
+                .ok_or(CookError::Verification)?;
+            let center = Point::from(Vec3::from_slice(hot));
+            let other = Point::from(full.center);
+            let distance = (center - other).norm();
+            if distance + f64::from(full.radius) <= f64::from(hot[3]) {
+                continue;
+            }
+            if distance + f64::from(hot[3]) <= f64::from(full.radius) {
+                *hot = full.center.extend(full.radius).to_array();
+            } else {
+                *hot = enclose(&[
+                    (center, f64::from(hot[3]), 0.),
+                    (other, f64::from(full.radius), 0.),
+                ])?;
+            }
+        }
+    }
     for (dst, value) in bytes[4 * offset..]
         .chunks_exact_mut(4)
         .zip(bounds.into_iter().flatten())
@@ -52,14 +82,14 @@ fn measure_chunk(
     let mut probe = |t: usize, out: &mut Vec<Sphere>| -> Result<()> {
         runtime.sample(
             clip,
-            SampleTime::new((t / 2) as u32, if t % 2 == 0 { 0 } else { 32768 }),
+            SampleTime::new((t / 4) as u32, ((t % 4) * 16384) as u16),
         )?;
         let t = if src.closing.is_some() {
             t
-        } else if src.raw.looping {
-            t % src.times()
+        } else if src.raw.looping && src.n > 1 {
+            t % (4 * src.n)
         } else {
-            t.min(src.times() - 1)
+            t.min(4 * (src.n - 1))
         };
         out.clear();
         for &weight in src.weights() {
@@ -74,12 +104,14 @@ fn measure_chunk(
         Ok(())
     };
 
-    let (mut left, mut mid, mut right) = (Vec::new(), Vec::new(), Vec::new());
-    probe(2 * src.span(first).start, &mut left)?;
+    let mut probes: [Vec<Sphere>; 5] = Default::default();
+    probe(4 * src.span(first).start, &mut probes[0])?;
     let mut spheres = Vec::new();
+    let mut quarters = Vec::new();
     let mut source = Vec::with_capacity(src.bones.len());
     for (i, bound) in bounds.iter_mut().enumerate() {
         spheres.clear();
+        quarters.clear();
         for frame in src.span(first + i) {
             // Keep the original source shells even when a fold moves the entire clip.
             for &weight in src.weights() {
@@ -95,18 +127,34 @@ fn measure_chunk(
                 }
             }
             // Runtime time normalization handles the wrap or clamped last interval.
-            probe(2 * frame + 1, &mut mid)?;
-            probe(2 * frame + 2, &mut right)?;
-            for j in 0..left.len() {
-                let chord = (left[j].0 + right[j].0) * 0.5;
-                let sagitta = (mid[j].0 - chord).norm();
-                for (p, r) in [left[j], mid[j], right[j]] {
+            for (quarter, out) in probes.iter_mut().enumerate().skip(1) {
+                probe(4 * frame + quarter, out)?;
+            }
+            for j in 0..probes[0].len() {
+                let chord = (probes[0][j].0 + probes[4][j].0) * 0.5;
+                let sagitta = (probes[2][j].0 - chord).norm();
+                for k in [0, 2, 4] {
+                    let (p, r) = probes[k][j];
                     spheres.push((p, r, sagitta + 1e-4 * p.norm()));
                 }
+                for k in [1, 3] {
+                    let (p, r) = probes[k][j];
+                    quarters.push((p, r, 1e-4 * p.norm()));
+                }
             }
-            core::mem::swap(&mut left, &mut right);
+            probes.swap(0, 4);
         }
+        // Preserve the center and radius when the existing sagitta margin
+        // already covers the additional samples. Refit only for excursions.
         *bound = enclose(&spheres)?;
+        let center = Point::from(Vec3::from_slice(bound));
+        if quarters
+            .iter()
+            .any(|&(p, r, margin)| (p - center).norm() + r + margin > f64::from(bound[3]))
+        {
+            spheres.append(&mut quarters);
+            *bound = enclose(&spheres)?;
+        }
     }
     Ok(())
 }

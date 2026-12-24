@@ -27,12 +27,65 @@ pub(crate) struct Root {
     pub cycle: [f32; 7],
     pub step: bool,
 }
-pub(crate) fn root_transform([x, y, z, a, b, c, d]: [f32; 7]) -> Transform {
-    Transform::new(
-        Vec3::new(x, y, z),
-        math::quat_safe_norm(Quat::from_xyzw(a, b, c, d), Quat::IDENTITY),
-        Vec3::ONE,
-    )
+// Keep unwrapped positions and orientations in f64 until the final sample,
+// including when the seam itself lies outside the f32 range.
+#[derive(Clone, Copy)]
+pub(crate) struct RootPose {
+    p: Point,
+    q: Wide,
+}
+
+fn conjugate([x, y, z, w]: Wide) -> Wide {
+    [-x, -y, -z, w]
+}
+
+fn quat_product([x, y, z, w]: Wide, [a, b, c, d]: Wide) -> Wide {
+    [
+        w * a + x * d + y * c - z * b,
+        w * b - x * c + y * d + z * a,
+        w * c + x * b - y * a + z * d,
+        w * d - x * a - y * b - z * c,
+    ]
+}
+
+// Match the runtime's q * v * conjugate(q) reduction order even when
+// large rotated components nearly cancel along a physical axis.
+fn rotate(q: Wide, Point([x, y, z]): Point) -> Point {
+    let v = quat_product(q, [x, y, z, 0.]);
+    let [x, y, z, _] = quat_product(v, conjugate(q));
+    Point([x, y, z])
+}
+
+impl RootPose {
+    pub fn from_sample(sample: [f32; 7]) -> Self {
+        let [x, y, z, a, b, c, d] = sample.map(f64::from);
+        Self {
+            p: Point([x, y, z]),
+            q: unit([a, b, c, d]).expect("validated root rotation"),
+        }
+    }
+    pub fn narrow(self) -> Transform {
+        Transform::new(
+            self.p.narrow(),
+            Quat::from_array(self.q.map(|v| v as f32)),
+            Vec3::ONE,
+        )
+    }
+    pub fn inverse(self) -> Self {
+        let q = conjugate(self.q);
+        Self {
+            p: rotate(q, self.p * -1.),
+            q,
+        }
+    }
+    pub fn midpoint(self, other: Self) -> Self {
+        let sign = if dot(self.q, other.q) < 0. { -1. } else { 1. };
+        let q = core::array::from_fn(|i| self.q[i] + sign * other.q[i]);
+        Self {
+            p: (self.p + other.p) * 0.5,
+            q: unit(q).expect("shortest arc"),
+        }
+    }
 }
 
 pub(crate) fn root_matches(a: Transform, b: Transform) -> bool {
@@ -48,28 +101,25 @@ pub(crate) fn root_matches(a: Transform, b: Transform) -> bool {
         && math::quat_dot(d, d) <= 1e-10
 }
 impl Root {
-    pub fn seam(&self) -> Transform {
-        let first = root_transform(self.samples[0]);
-        let cycle = root_transform(self.cycle);
-        Transform::new(
-            first.translation + math::quat_mul_vec3(first.rotation, cycle.translation),
-            math::quat_safe_norm(
-                math::quat_mul(first.rotation, cycle.rotation),
-                Quat::IDENTITY,
-            ),
-            Vec3::ONE,
-        )
+    pub fn seam(&self) -> RootPose {
+        let first = RootPose::from_sample(self.samples[0]);
+        let cycle = RootPose::from_sample(self.cycle);
+        RootPose {
+            p: first.p + rotate(first.q, cycle.p),
+            q: unit(quat_product(first.q, cycle.q)).expect("unit root rotations"),
+        }
     }
     fn can_trim(&self) -> bool {
         let n = self.samples.len();
         if n == 2 && !self.step {
             return false;
         }
-        let end = root_transform(self.samples[n - 1]);
+        let end = RootPose::from_sample(self.samples[n - 1]);
         let seam = self.seam();
-        let mid =
-            |b| error_metric::blend(root_transform(self.samples[n - 2]), b, 0.5, [self.step; 3]);
-        root_matches(end, seam) && root_matches(mid(end), mid(seam))
+        let prev = RootPose::from_sample(self.samples[n - 2]);
+        root_matches(end.narrow(), seam.narrow())
+            && (self.step
+                || root_matches(prev.midpoint(end).narrow(), prev.midpoint(seam).narrow()))
     }
 }
 
@@ -295,7 +345,7 @@ fn floor(v: Vec3, min: f32, changed: &mut bool) -> Vec3 {
 fn positions(
     track: Option<&RawKeyframeTrack<Vec3>>,
     default: Vec3,
-    joint: Option<u16>,
+    joint: Option<(u16, u16)>,
     n: usize,
     rate: Rate,
     cfg: &CookConfig,
@@ -315,19 +365,21 @@ fn positions(
         out.push(p);
     }
     if distance > cfg.rebase_extreme_translation_threshold {
-        let origin = if cfg.rebase_extreme_translations {
-            out[0]
+        let root = joint.is_none_or(|(_, parent)| parent == NO_PARENT);
+        let origin = if root && cfg.rebase_extreme_translations {
+            let origin = out[0];
+            for p in &mut out {
+                *p = *p - origin;
+            }
+            origin
         } else {
             Point::default()
         };
         log.push(CookDiagnostic::ExtremeTranslation {
-            joint,
+            joint: joint.map(|(id, _)| id),
             distance_m: distance,
             origin: origin.0,
         });
-        for p in &mut out {
-            *p = *p - origin;
-        }
     }
     Ok(out)
 }
@@ -368,17 +420,10 @@ fn trajectory(
     let cycle = if let Some((t, q)) = root.cycle_override {
         root_sample(Point::from(t), q.wide())?
     } else {
-        let [x, y, z, w] = rotations[0];
-        let [a, b, c, d] = rotations[n - 1];
-        let delta = [
-            w * a - x * d - y * c + z * b,
-            w * b - y * d - z * a + x * c,
-            w * c - z * d - x * b + y * a,
-            w * d + x * a + y * b + z * c,
-        ];
+        let inv = conjugate(rotations[0]);
         root_sample(
-            Affine::rotation([-x, -y, -z, w]).apply(p[n - 1] - p[0]),
-            delta,
+            Affine::rotation(inv).apply(p[n - 1] - p[0]),
+            quat_product(inv, rotations[n - 1]),
         )?
     };
     Ok(Root {
@@ -554,7 +599,7 @@ impl BaseSamples {
     }
 }
 
-fn joint_steps(joint: &RawJointTrack) -> [bool; 3] {
+pub(crate) fn joint_steps(joint: &RawJointTrack) -> [bool; 3] {
     [
         joint.rotation.as_ref().is_some_and(step),
         joint.translation.as_ref().is_some_and(step),
@@ -623,11 +668,26 @@ fn check_working_set(raw: &RawClip, frames: usize, limit: usize) -> Result<()> {
     // Global folding retains both the reference grid and a subtree cache at
     // integer and half frames. Include local poses, track values and scratch.
     let mut bone_bytes = error_metric::working_bytes_per_bone_frame();
-    if raw.additive_base.is_some() {
-        // Two additional half-weight FK grids plus the external pose and its
-        // unscaled model rotations at keys and midpoints.
-        bone_bytes +=
-            2 * (size_of::<error_metric::Maps>() + size_of::<Transform>() + size_of::<Affine>());
+    let mut fixed_bytes = 0;
+    if let Some(base) = &raw.additive_base {
+        // The second weight adds FK grids even when the external pose is static.
+        bone_bytes += 2 * size_of::<error_metric::Maps>();
+        let model_bytes = if raw.additive_mode == AdditiveMode::MeshSpace {
+            size_of::<Affine>()
+        } else {
+            0
+        };
+        let base_bytes = size_of::<Transform>()
+            .checked_add(model_bytes)
+            .ok_or(Overflow)?;
+        match base {
+            RawAdditiveBase::Pose(pose) => {
+                fixed_bytes = (pose.len() as u64)
+                    .checked_mul(base_bytes as u64)
+                    .ok_or(Overflow)?;
+            }
+            RawAdditiveBase::Tracks(_) => bone_bytes += 2 * base_bytes,
+        }
     }
     let scalar_bytes = size_of::<(f32, bool)>() + 2 * size_of::<Value>();
     let root_bytes = if raw.root_motion.is_some() {
@@ -640,7 +700,10 @@ fn check_working_set(raw: &RawClip, frames: usize, limit: usize) -> Result<()> {
         .and_then(|v| v.checked_add((raw.scalars.len() as u64).checked_mul(scalar_bytes as u64)?))
         .and_then(|v| v.checked_add(root_bytes as u64))
         .ok_or(Overflow)?;
-    let estimated_bytes = per_frame.checked_mul(frames as u64).ok_or(Overflow)?;
+    let estimated_bytes = per_frame
+        .checked_mul(frames as u64)
+        .and_then(|v| v.checked_add(fixed_bytes))
+        .ok_or(Overflow)?;
     if estimated_bytes > limit as u64 {
         return Err(CookError::WorkingSetExceeded {
             estimated_bytes,
@@ -719,6 +782,25 @@ pub(crate) fn prepare<'a>(
     raw: &'a RawClip,
     config: &'a CookConfig,
 ) -> Result<SourceClip<'a>> {
+    prepare_impl(sk, raw, config, true)
+}
+
+// Authoring divides the actual target by the base before any wire scale floor.
+pub(crate) fn prepare_target<'a>(
+    sk: &RawSkeleton,
+    raw: &'a RawClip,
+    config: &'a CookConfig,
+) -> Result<SourceClip<'a>> {
+    prepare_impl(sk, raw, config, false)
+}
+
+fn prepare_impl<'a>(
+    sk: &RawSkeleton,
+    raw: &'a RawClip,
+    config: &'a CookConfig,
+    apply_floor: bool,
+) -> Result<SourceClip<'a>> {
+    let scale_floor = if apply_floor { config.scale_floor } else { 0. };
     if raw.additive_base.is_some() && raw.additive_mode == AdditiveMode::None {
         return Err(CookError::InvalidInput("a base requires an additive mode"));
     }
@@ -771,7 +853,7 @@ pub(crate) fn prepare<'a>(
             return Err(Invalid("nonfinite rest transform"));
         }
         x.rotation = normalized_rotation(x.rotation)?;
-        x.scale = floor(x.scale, config.scale_floor, &mut changed);
+        x.scale = floor(x.scale, scale_floor, &mut changed);
         let (raw_default, default) =
             if raw.default_pose_source == DefaultPoseSource::SkeletonBindPose {
                 (sk.rest_pose[i], *x)
@@ -782,7 +864,7 @@ pub(crate) fn prepare<'a>(
         let positions = positions(
             joint.translation.as_ref(),
             default.translation,
-            Some(i as u16),
+            Some((i as u16, sk.parents[i])),
             n,
             rate,
             config,
@@ -805,7 +887,7 @@ pub(crate) fn prepare<'a>(
                 Some(t) => Vec3::from_slice(&narrow(sample(t, f, rate)?)?),
                 None => default.scale,
             };
-            let scale = floor(scale, config.scale_floor, &mut changed);
+            let scale = floor(scale, scale_floor, &mut changed);
             uniform &= scale.x == scale.y && scale.y == scale.z;
             if !p.narrow().is_finite() {
                 return Err(Overflow);

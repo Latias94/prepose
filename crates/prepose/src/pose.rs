@@ -27,10 +27,29 @@ impl LocalPoseRef<'_> {
     }
 
     /// Stream directly into a downstream solver without a staging buffer.
-    pub fn write_to_writer<W: PoseWriter>(&self, writer: &mut W) {
+    pub fn write_to_writer<W: PoseWriter + ?Sized>(&self, writer: &mut W) {
         for i in 0..self.joint_count {
             writer.write_transform(i, self.transform(i));
         }
+    }
+
+    /// Stream directly into a downstream solver, propagating length or storage errors.
+    pub fn try_write_to_writer<W: PoseWriter + ?Sized>(
+        &self,
+        writer: &mut W,
+    ) -> Result<(), crate::SampleError> {
+        if let Some(actual) = writer.expected_len() {
+            if actual != self.joint_count {
+                return Err(crate::SampleError::LengthMismatch {
+                    expected: self.joint_count,
+                    actual,
+                });
+            }
+        }
+        for i in 0..self.joint_count {
+            writer.try_write_transform(i, self.transform(i))?;
+        }
+        Ok(())
     }
 }
 

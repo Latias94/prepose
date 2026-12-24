@@ -55,6 +55,7 @@ fn interpolate(frames: &[Vec<Transform>], time: SampleTime, out: &mut LocalPose)
 }
 
 struct Pipeline {
+    scale_inheritance: ScaleInheritance,
     parents: Vec<u16>,
     rest: LocalPose,
     frames: Vec<Vec<Transform>>,
@@ -76,7 +77,6 @@ struct Controls {
     seconds: f64,
     blend: f32,
     twist: f32,
-    ignore: bool,
 }
 
 impl Pipeline {
@@ -149,13 +149,13 @@ impl Pipeline {
                 &skeleton,
                 out.as_ref(),
                 Affine3A::IDENTITY,
-                inheritance(controls.ignore),
+                self.scale_inheritance,
                 models,
             )
             .unwrap();
         }
     }
-    fn digest(&mut self, view: ClipView<'_>, ignore: bool, mode: SimdMode) -> blake3::Hash {
+    fn digest(&mut self, view: ClipView<'_>, mode: SimdMode) -> blake3::Hash {
         let mut hash = blake3::Hasher::new();
         hash.update(view.as_bytes());
         for seconds in [0., 0.317, 1.125, 1.999, -0.0625] {
@@ -165,7 +165,6 @@ impl Pipeline {
                     seconds,
                     blend: 0.375,
                     twist: 0.625,
-                    ignore,
                 },
                 mode,
             );
@@ -247,8 +246,8 @@ async fn mount(report: Rc<CookReport>, state: Rc<RefCell<State>>) {
                 }
             }
             Query::Verify(c) => {
-                *hashes = [SimdMode::Scalar4, SimdMode::Auto]
-                    .map(|mode| pipeline.digest(view, c.ignore, mode));
+                *hashes =
+                    [SimdMode::Scalar4, SimdMode::Auto].map(|mode| pipeline.digest(view, mode));
                 pipeline.evaluate(view, c, SimdMode::Auto);
             }
         }
@@ -314,6 +313,7 @@ impl PreposeSandbox {
             twist.as_mut().set_rotation(i, rig::rotation(0., 0.4, 0.));
         }
         let pipeline = Pipeline {
+            scale_inheritance: cfg.scale_inheritance,
             parents: skeleton.parents,
             rest,
             frames,
@@ -333,7 +333,6 @@ impl PreposeSandbox {
             seconds: 0.,
             blend: 0.,
             twist: 0.,
-            ignore: ignore_parent_scale,
         };
         let state = Rc::new(RefCell::new(State {
             pipeline,
@@ -353,13 +352,15 @@ impl PreposeSandbox {
         sandbox.run(Query::Frame(controls));
         sandbox
     }
-    /// Evaluate both branches at the same clock, layer weights and FK convention.
+    /// Evaluate both branches with the FK convention chosen at construction.
+    /// The final argument is retained for browser compatibility. Changing scale
+    /// inheritance requires cooking a new session with matching bounds.
     pub fn eval_frame(
         &mut self,
         time_sec: f64,
         blend_weight: f32,
         additive_weight: f32,
-        ignore_parent_scale: bool,
+        _ignore_parent_scale: bool,
     ) {
         self.controls = Controls {
             seconds: time_sec,
@@ -373,7 +374,6 @@ impl PreposeSandbox {
             } else {
                 0.
             },
-            ignore: ignore_parent_scale,
         };
         self.run(Query::Frame(self.controls));
     }
@@ -497,6 +497,21 @@ impl PreposeSandbox {
 mod tests {
     use super::*;
     #[test]
+    fn scale_inheritance_is_fixed_when_cooking_the_session() {
+        let positions = [false, true].map(|ignore| {
+            let mut rig = PreposeSandbox::new(3, 0, false, ignore);
+            rig.eval_frame(0.3, 0., 0., ignore);
+            let decoded = rig.decoded_positions();
+            let reference = rig.reference_positions();
+            rig.eval_frame(0.3, 0., 0., !ignore);
+            assert_eq!(decoded, rig.decoded_positions());
+            assert_eq!(reference, rig.reference_positions());
+            decoded
+        });
+        assert_ne!(positions[0], positions[1]);
+    }
+
+    #[test]
     fn all_rigs_certify_and_agree() {
         std::thread::scope(|scope| {
             for (id, count, frames) in [(0, 24, 75), (1, 65, 120), (2, 128, 64), (3, 24, 75)] {
@@ -534,12 +549,6 @@ mod tests {
                     let before = rig.decoded_positions();
                     assert_eq!(rig.verify_parity_blake3().len(), 64);
                     assert_eq!(before, rig.decoded_positions());
-                    if id == 3 {
-                        rig.eval_frame(0.3, 0., 0., false);
-                        let full = rig.decoded_positions();
-                        rig.eval_frame(0.3, 0., 0., true);
-                        assert_ne!(full, rig.decoded_positions());
-                    }
                 });
             }
         });

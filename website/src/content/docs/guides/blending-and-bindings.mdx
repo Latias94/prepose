@@ -11,7 +11,7 @@ let overlay = ClipBinding::try_mapped(
 )?;
 ```
 
-Here the clip contains three tracks. Target joint 8 receives source track 1. The mapping does no axis conversion or retargeting. For stack storage, construct `ClipBindingRef::Mapped` and call `validate_binding_ref` during setup.
+Here the clip contains three tracks. Target joint 8 receives source track 1. The mapping does no axis conversion or retargeting. When a partial clip uses `DefaultPoseSource::SkeletonBindPose`, set `RawSkeleton::skeleton_hash` to the target skeleton's `compute_skeleton_hash(&target_skeleton)` during cooking (ensuring mapped rest transforms match semantically) — otherwise `try_mapped` rejects mismatched source vs. target skeleton hashes; alternatively use `DefaultPoseSource::Identity` with explicit tracks. For stack storage, construct `ClipBindingRef::Mapped` and call `validate_binding_ref` during setup.
 
 ## Handle missing joints
 

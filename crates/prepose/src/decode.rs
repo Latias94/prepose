@@ -1180,10 +1180,11 @@ impl ClipView<'_> {
             Transform::IDENTITY
         };
         if r.class == Animated && t.class == Default && s.class == Default {
-            return Ok(Transform {
-                rotation: self.joint_rotation(interval()?, r),
-                ..defaults
-            });
+            return Ok(Transform::new(
+                defaults.translation,
+                self.joint_rotation(interval()?, r),
+                defaults.scale,
+            ));
         }
         let tags = self.sections[1].offset_words as usize;
         let rotations = tags + (h.const_rot_count as usize).div_ceil(16);
@@ -1485,16 +1486,34 @@ impl ClipView<'_> {
     ) -> Result<(), SampleError> {
         self.write_pose::<false>(self.interval(time), binding, rest_pose, out, |_, _| {})
     }
-    /// Write each target joint through a monomorphized output sink.
-    pub fn sample_pose_writer<W: PoseWriter>(
+    /// Write each target joint through a monomorphized or dynamically dispatched output sink.
+    pub fn sample_pose_writer<W: PoseWriter + ?Sized>(
         &self,
         time: SampleTime,
         binding: ClipBindingRef<'_>,
         rest_pose: Option<LocalPoseRef<'_>>,
         writer: &mut W,
     ) -> Result<(), SampleError> {
+        check_pose_writer_len(writer, target_count(binding))?;
         self.sample_into::<false>(self.interval(time)?, binding, rest_pose, |j, t, _| {
-            writer.write_transform(j, t);
+            writer.try_write_transform(j, t)
+        })
+    }
+    /// Write each target joint and its analytic parent-frame velocity in a single decode pass.
+    pub fn sample_pose_writer_with_velocity<W: PoseWriter + ?Sized, V: VelocityWriter + ?Sized>(
+        &self,
+        time: SampleTime,
+        binding: ClipBindingRef<'_>,
+        rest_pose: Option<LocalPoseRef<'_>>,
+        writer: &mut W,
+        velocities: &mut V,
+    ) -> Result<(), SampleError> {
+        let expected = target_count(binding);
+        check_pose_writer_len(writer, expected)?;
+        check_velocity_len(velocities, expected)?;
+        self.sample_into::<true>(self.interval(time)?, binding, rest_pose, |j, t, v| {
+            writer.try_write_transform(j, t)?;
+            velocities.write_velocity(j, v);
             Ok(())
         })
     }
@@ -1541,6 +1560,7 @@ impl ClipView<'_> {
         };
         let (left, right, center) = (at(a)?, at(b)?, self.interval(t)?);
         let dt = ((b - a) as f64 / 65536.0 / self.header.sample_rate_f64()) as f32;
+        let _ = self.defaults(rest_pose)?;
         let map = self.prepare_binding(binding, rest_pose, |j, _| {
             velocities.write_velocity(j, JointVelocity::ZERO);
             Ok(())
@@ -1578,6 +1598,18 @@ pub(crate) fn target_count(binding: ClipBindingRef<'_>) -> usize {
             target_joint_count, ..
         } => target_joint_count,
     }
+}
+
+pub(crate) fn check_pose_writer_len(
+    writer: &(impl PoseWriter + ?Sized),
+    expected: usize,
+) -> Result<(), SampleError> {
+    if let Some(actual) = writer.expected_len() {
+        if actual != expected {
+            return Err(SampleError::LengthMismatch { expected, actual });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_velocity_len(
@@ -1874,5 +1906,67 @@ mod tests {
         for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
             dispatch_simd(SimdLevel::resolve(mode), Check);
         }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn pose_writer_enforces_length_scale_storage_and_zero_padding() {
+        use crate::LocalPose;
+        let data = mixed_width_clip();
+        let clip = ClipView::parse(data.as_ref()).unwrap();
+        let binding = ClipBindingRef::Identity {
+            joint_count: MIXED_JOINTS,
+        };
+        let t = SampleTime::new(7, 12345);
+
+        // Short [Transform] slice must fail with LengthMismatch rather than truncating silently.
+        let mut short_aos = [Transform::IDENTITY; MIXED_JOINTS - 1];
+        assert_eq!(
+            clip.sample_pose_writer(t, binding, None, &mut short_aos[..]),
+            Err(SampleError::LengthMismatch {
+                expected: MIXED_JOINTS,
+                actual: MIXED_JOINTS - 1,
+            })
+        );
+
+        // Short LocalPoseMut must also fail with LengthMismatch.
+        let mut short_pose = LocalPose::identity(MIXED_JOINTS - 1, false);
+        assert_eq!(
+            clip.sample_pose_writer(t, binding, None, &mut short_pose.as_mut()),
+            Err(SampleError::LengthMismatch {
+                expected: MIXED_JOINTS,
+                actual: MIXED_JOINTS - 1,
+            })
+        );
+
+        // Single-pass sample_pose_writer_with_velocity matches sample_with_velocity bit-for-bit.
+        let mut aos = [Transform::IDENTITY; MIXED_JOINTS];
+        let mut vel_aos = [JointVelocity::ZERO; MIXED_JOINTS];
+        clip.sample_pose_writer_with_velocity(t, binding, None, &mut aos[..], &mut vel_aos[..])
+            .unwrap();
+        let mut soa = LocalPose::identity(MIXED_JOINTS, false);
+        let mut vel_soa = [JointVelocity::ZERO; MIXED_JOINTS];
+        clip.sample_with_velocity(t, binding, None, &mut soa.as_mut(), &mut vel_soa[..])
+            .unwrap();
+        for j in 0..MIXED_JOINTS {
+            assert_eq!(aos[j], soa.as_ref().transform(j));
+            assert_eq!(vel_aos[j], vel_soa[j]);
+        }
+
+        // LocalPoseMut::try_write_transform rejects non-unit scale when scale storage is absent.
+        let mut no_scale = LocalPose::identity(1, false);
+        let scaled = Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::splat(2.0));
+        assert_eq!(
+            no_scale.as_mut().try_write_transform(0, scaled),
+            Err(SampleError::MissingScaleStorage)
+        );
+
+        // decode_joint fast path must zero _pad0/_pad1 even if caller supplies NaN padding.
+        let mut dirty_default = Transform::IDENTITY;
+        dirty_default._pad0 = f32::NAN;
+        dirty_default._pad1 = 42.0;
+        let sampled = clip.sample_joint(t, 2, Some(dirty_default)).unwrap();
+        assert_eq!(sampled._pad0.to_bits(), 0);
+        assert_eq!(sampled._pad1.to_bits(), 0);
     }
 }

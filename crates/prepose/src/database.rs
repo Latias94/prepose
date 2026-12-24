@@ -86,6 +86,7 @@ impl Default for DatabaseLimits {
 
 /// Failure to mount a directory or bulk chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DatabaseError {
     /// Unexpected container type.
     InvalidMagic,
@@ -128,10 +129,7 @@ fn header(bytes: &[u8], limits: DatabaseLimits, magic: u32) -> Result<(), Databa
     if bytes.len() > limits.max_bytes {
         return Err(LimitExceeded);
     }
-    if bytes.len() < if magic == BULK { 32 } else { 64 }
-        || bytes.len() % 16 != 0
-        || u64::from(word(bytes, 2)) * 4 != bytes.len() as u64
-    {
+    if bytes.len() < if magic == BULK { 32 } else { 64 } {
         return Err(InvalidLength);
     }
     if word(bytes, 0) != magic {
@@ -139,6 +137,9 @@ fn header(bytes: &[u8], limits: DatabaseLimits, magic: u32) -> Result<(), Databa
     }
     if word(bytes, 1) != VERSION {
         return Err(UnsupportedVersion);
+    }
+    if bytes.len() % 16 != 0 || u64::from(word(bytes, 2)) * 4 != bytes.len() as u64 {
+        return Err(InvalidLength);
     }
     Ok(())
 }
@@ -775,7 +776,7 @@ impl DatabaseView<'_> {
         Ok(tier)
     }
     /// Stream a pose into a custom sink with the same binding semantics as `ClipView`.
-    pub fn sample_pose_writer<W: PoseWriter>(
+    pub fn sample_pose_writer<W: PoseWriter + ?Sized>(
         &self,
         id: u32,
         hot: ClipView<'_>,
@@ -785,10 +786,10 @@ impl DatabaseView<'_> {
         chunks: &(impl ChunkProvider + ?Sized),
         writer: &mut W,
     ) -> Result<SampleTier, SampleError> {
+        decode::check_pose_writer_len(writer, decode::target_count(binding))?;
         let (interval, tier) = self.interval(id, &hot, time, chunks)?;
         hot.sample_into::<false>(interval, binding, rest, |j, t, _| {
-            writer.write_transform(j, t);
-            Ok(())
+            writer.try_write_transform(j, t)
         })?;
         Ok(tier)
     }

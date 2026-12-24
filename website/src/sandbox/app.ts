@@ -57,10 +57,11 @@ let position = 0,
   selected = 0;
 let parents: Uint16Array, frame: Frame | undefined;
 const ignore = () => select('scale').selectedIndex === 1;
-const draw = viewer(document.querySelector('canvas')!, (id, pin) => {
-  if (!ready) return;
+const { draw, clear: clearViewer } = viewer(document.querySelector('canvas')!, (id, pin) => {
+  if (!ready || !frame || !parents || id >= parents.length) return;
   if (pin && id >= 0) joint.selectedIndex = id;
   const next = id < 0 ? joint.selectedIndex : id;
+  if (next < 0 || next >= parents.length) return;
   if (!pin && next === selected) return;
   selected = next;
   dirty = true;
@@ -73,6 +74,8 @@ function controls(enabled: boolean) {
 function fail() {
   ready = false;
   controls(false);
+  for (const id of ['rig', 'precision', 'strip', 'scale', 'mix', 'twist', 'heat', 'bounds', 'ghost'])
+    input(id).disabled = true;
   byId('failure').hidden = false;
   byId('loading').hidden = true;
   byId('badge').classList.remove('ok');
@@ -91,6 +94,7 @@ function cook() {
   ready = false;
   busy = false;
   frame = undefined;
+  clearViewer();
   controls(false);
   byId('loading').hidden = false;
   text('loading', 'Cooking and certifying…');
@@ -166,6 +170,7 @@ worker.onmessage = ({ data: d }) => {
     if (d.micros !== undefined) text('decode', d.micros.toFixed(2));
     text('clock', `${d.time.toFixed(3)} / ${duration.toFixed(2)} s`);
     if (playing) time.value = String(d.time);
+    if (d.joint < 0 || d.joint >= parents.length || d.local.length < 7) return;
     text(
       'inspecting',
       d.joint === joint.selectedIndex

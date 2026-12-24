@@ -7,7 +7,7 @@ use prepose::{
     AdditivePoseRef, ClipBindingRef, ClipView, LocalPose, PoseBlender, RootTime, SampleTime,
     SkeletonView,
 };
-use preprocess::{root_matches, root_transform};
+use preprocess::{RootPose, root_matches};
 
 fn check(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Verification) }
@@ -56,7 +56,7 @@ impl Runtime {
     pub fn decoded_models(
         &mut self,
         src: &SourceClip,
-        t: usize,
+        quarter: usize,
         weight: f32,
         out: &mut [Affine3A],
     ) -> Result<()> {
@@ -64,8 +64,28 @@ impl Runtime {
             return self.models(src, &self.pose, out);
         };
         let mut pose = self.composed.as_mut();
-        pose.copy_from_transforms(base.pose(t))
-            .map_err(|_| Verification)?;
+        // Certification caches base keys and half-frames. BNDS also needs
+        // quarter-frames interpolated directly from the original key pair.
+        if let (1 | 3, Some(RawAdditiveBase::Tracks(tracks))) =
+            (quarter % 4, &src.raw.additive_base)
+        {
+            let f = quarter / 4;
+            let next = if f + 1 == src.n && src.closing.is_none() {
+                0
+            } else {
+                f + 1
+            };
+            let a = base.pose(2 * f);
+            let b = base.pose(2 * next);
+            let alpha = (quarter % 4) as f32 * 0.25;
+            for (j, track) in tracks.iter().enumerate() {
+                let x = error_metric::blend(a[j], b[j], alpha, preprocess::joint_steps(track));
+                check(pose.set_transform(j, x))?;
+            }
+        } else {
+            pose.copy_from_transforms(base.pose(quarter / 2))
+                .map_err(|_| Verification)?;
+        }
         let delta = AdditivePoseRef::from_local_ref(self.pose.as_ref());
         let config = Default::default();
         match src.raw.additive_mode {
@@ -113,7 +133,7 @@ fn verify_root(src: &SourceClip, clip: &ClipView, root: &preprocess::Root) -> Re
         .closing
         .as_ref()
         .and_then(|c| c.root)
-        .map(root_transform);
+        .map(RootPose::from_sample);
     let sample = |frame, fraction| {
         let (p, q) = clip
             .sample_root(SampleTime::new(frame, fraction))
@@ -124,31 +144,30 @@ fn verify_root(src: &SourceClip, clip: &ClipView, root: &preprocess::Root) -> Re
         Ok(Transform::new(p, q, Vec3::ONE))
     };
     for (f, &x) in root.samples.iter().enumerate() {
-        let a = root_transform(x);
-        check(root_matches(a, sample(f as u32, 0)?))?;
+        let a = RootPose::from_sample(x);
+        check(root_matches(a.narrow(), sample(f as u32, 0)?))?;
         let mid = sample(f as u32, 32768)?;
-        let expected = if root.step || (f + 1 == src.n && (!src.raw.looping || src.n == 1)) {
+        let expected = if root.step || (f + 1 == src.n && !src.raw.looping) {
             a
         } else {
             let b = if f + 1 < src.n {
-                root_transform(root.samples[f + 1])
+                RootPose::from_sample(root.samples[f + 1])
             } else {
                 closing.unwrap_or_else(|| root.seam())
             };
-            error_metric::blend(a, b, 0.5, [false; 3])
+            a.midpoint(b)
         };
-        check(root_matches(expected, mid))?;
+        check(root_matches(expected.narrow(), mid))?;
     }
     if let Some(end) = closing {
-        check(root_matches(end, root.seam()))?;
+        check(root_matches(end.narrow(), root.seam().narrow()))?;
     }
-    let cycle = if src.raw.looping {
-        root_transform(root.cycle)
+    let (cycle, back) = if src.raw.looping {
+        let c = RootPose::from_sample(root.cycle);
+        (c.narrow(), c.inverse().narrow())
     } else {
-        Transform::IDENTITY
+        (Transform::IDENTITY, Transform::IDENTITY)
     };
-    let inv = cycle.rotation.conjugate();
-    let back = Transform::new(math::quat_mul_vec3(inv, -cycle.translation), inv, Vec3::ONE);
     for (n, expected) in [(1, cycle), (-1, back)] {
         let delta = clip
             .sample_root_delta(RootTime::ZERO, RootTime::new(n, SampleTime::ZERO))
@@ -257,7 +276,7 @@ fn measure(
 
         let frame_errors = &mut errors[i * n..(i + 1) * n];
         for &weight in src.weights() {
-            runtime.decoded_models(src, t, weight, &mut rt_act)?;
+            runtime.decoded_models(src, 2 * t, weight, &mut rt_act)?;
             let probe = error_metric::Probe::new(src, t, weight);
             probe.forward(&mut reference, |j| locals[j]);
             let pose = runtime.pose.as_ref();

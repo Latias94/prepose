@@ -79,9 +79,12 @@ external mocap corpora out of Git.
 ## Release checklist
 
 1. Ensure `verim` is pointed at its published crates.io version in root
-   `Cargo.toml`, update `[workspace.package].version` and `[workspace.dependencies].prepose`
-   together, refresh `Cargo.lock`, move release notes from `[Unreleased]` into
-   `## [X.Y.Z]` in `CHANGELOG.md`, and run `python3 -B scripts/check_release_version.py check --tag vX.Y.Z`.
+   `Cargo.toml`, update `[workspace.package].version`, `[workspace.dependencies].prepose`,
+   and `[workspace.dependencies].prepose-cook` together, refresh `Cargo.lock` (plus
+   standalone `gpu-verify/Cargo.lock` and `shootout/rust-runner/Cargo.lock`), move release
+   notes from `[Unreleased]` into `## [X.Y.Z]` in `CHANGELOG.md`, and run
+   `python3 -B scripts/check_release_version.py check --tag vX.Y.Z` (tagged mode rejects
+   local path overrides for external dependencies such as `verim`).
 2. Run **Release crates** manually with `dry_run` enabled on the release commit.
    An empty tag rehearses `HEAD`; the read-only `verify` job packages both
    `prepose` and `prepose-cook` without entering the `crates-io` environment or

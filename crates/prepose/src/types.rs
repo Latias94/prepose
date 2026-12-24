@@ -372,6 +372,12 @@ impl Default for RootTranslationBlend {
 ///
 /// Enables direct AoS, ECS component, or single-bone output without intermediate buffers.
 pub trait PoseWriter {
+    /// Optional exact joint count validated before sampling begins.
+    #[inline]
+    fn expected_len(&self) -> Option<usize> {
+        None
+    }
+
     /// Write rotation for target joint index `joint`.
     fn write_rotation(&mut self, joint: usize, rotation: Quat);
     /// Write translation for target joint index `joint`.
@@ -385,6 +391,70 @@ pub trait PoseWriter {
         self.write_translation(joint, transform.translation);
         self.write_rotation(joint, transform.rotation);
         self.write_scale(joint, transform.scale);
+    }
+
+    /// Fallible transform write used by sampling entry points to propagate
+    /// bounds or storage errors (such as missing scale storage on [`LocalPoseMut`]).
+    #[inline]
+    fn try_write_transform(
+        &mut self,
+        joint: usize,
+        transform: Transform,
+    ) -> Result<(), crate::SampleError> {
+        self.write_transform(joint, transform);
+        Ok(())
+    }
+}
+
+impl PoseWriter for [Transform] {
+    #[inline]
+    fn expected_len(&self) -> Option<usize> {
+        Some(self.len())
+    }
+
+    #[inline]
+    fn write_rotation(&mut self, joint: usize, rotation: Quat) {
+        if let Some(slot) = self.get_mut(joint) {
+            slot.rotation = rotation;
+        }
+    }
+
+    #[inline]
+    fn write_translation(&mut self, joint: usize, translation: Vec3) {
+        if let Some(slot) = self.get_mut(joint) {
+            slot.translation = translation;
+        }
+    }
+
+    #[inline]
+    fn write_scale(&mut self, joint: usize, scale: Vec3) {
+        if let Some(slot) = self.get_mut(joint) {
+            slot.scale = scale;
+        }
+    }
+
+    #[inline]
+    fn write_transform(&mut self, joint: usize, transform: Transform) {
+        if let Some(slot) = self.get_mut(joint) {
+            *slot = transform;
+        }
+    }
+
+    #[inline]
+    fn try_write_transform(
+        &mut self,
+        joint: usize,
+        transform: Transform,
+    ) -> Result<(), crate::SampleError> {
+        let len = self.len();
+        let Some(slot) = self.get_mut(joint) else {
+            return Err(crate::SampleError::LengthMismatch {
+                expected: joint + 1,
+                actual: len,
+            });
+        };
+        *slot = transform;
+        Ok(())
     }
 }
 
@@ -854,6 +924,11 @@ impl<'a> LocalPoseMut<'a> {
 
 impl<'a> PoseWriter for LocalPoseMut<'a> {
     #[inline]
+    fn expected_len(&self) -> Option<usize> {
+        Some(self.joint_count)
+    }
+
+    #[inline]
     fn write_rotation(&mut self, joint: usize, rotation: Quat) {
         if joint < self.joint_count {
             self.set_rotation(joint, rotation);
@@ -872,6 +947,24 @@ impl<'a> PoseWriter for LocalPoseMut<'a> {
         if joint < self.joint_count {
             let _ = self.set_scale(joint, scale);
         }
+    }
+
+    #[inline]
+    fn try_write_transform(
+        &mut self,
+        joint: usize,
+        transform: Transform,
+    ) -> Result<(), crate::SampleError> {
+        if joint >= self.joint_count {
+            return Err(crate::SampleError::LengthMismatch {
+                expected: joint + 1,
+                actual: self.joint_count,
+            });
+        }
+        if !self.set_transform(joint, transform) {
+            return Err(crate::SampleError::MissingScaleStorage);
+        }
+        Ok(())
     }
 }
 

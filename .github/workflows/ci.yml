@@ -5,6 +5,11 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: Include macos-latest ARM64 runner in test matrix
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -88,7 +93,7 @@ jobs:
           python3 -B scripts/generate_fuzz_seeds.py --self-test
           python3 -B shootout/run_shootout.py --self-test
           node scripts/run_wasi_parity.mjs --self-test
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny
       - run: cargo deny check
@@ -112,7 +117,19 @@ jobs:
       - run: cargo clippy --locked -p prepose-cook --all-targets --no-default-features -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked -p prepose --no-default-features --features alloc --no-deps
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked -p prepose --no-default-features --no-deps
       - run: cargo test --locked --doc --workspace --all-features
+      - run: cargo test --locked --doc -p prepose --no-default-features
+      - name: Run all prepose-cook examples
+        run: |
+          cargo run --locked -p prepose-cook --example basic_cook_and_skin
+          cargo run --locked -p prepose-cook --example blend_and_root_motion
+          cargo run --locked -p prepose-cook --example streaming_database
+          cargo run --locked -p prepose-cook --example afterpose_handoff
+      - name: Check shootout runner and headless WGSL Naga validation
+        run: |
+          cargo check --locked --manifest-path shootout/rust-runner/Cargo.toml --all-targets
+          cargo test --locked --manifest-path gpu-verify/Cargo.toml wgsl_shaders_parse_and_validate_with_naga
 
   msrv:
     needs: preflight
@@ -138,8 +155,12 @@ jobs:
       - uses: ./.github/actions/install-rust
         with:
           toolchain: '1.89.0'
+          targets: wasm32-unknown-unknown
           cache: 'false'
-      - run: cargo check --locked -p prepose-bench --all-targets
+      - run: |
+          cargo check --locked -p prepose-bench --all-targets
+          cargo check --locked -p prepose-sandbox --lib
+          cargo check --locked -p prepose-sandbox --lib --target wasm32-unknown-unknown
 
   no-std-and-wasm:
     needs: preflight
@@ -183,8 +204,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Reserve macOS ARM64 golden-hash runs for main, merge queues, and manual runs.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+        # Avoid scarce macos-latest runners on routine push/PR runs; enable on manual dispatch.
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.include_macos) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     permissions:
@@ -196,7 +217,7 @@ jobs:
       - uses: ./.github/actions/install-rust
         with:
           components: clippy
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: nextest
       - if: runner.os != 'Linux'

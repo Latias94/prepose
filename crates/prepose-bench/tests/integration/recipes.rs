@@ -3,13 +3,13 @@
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use prepose::{
     AccumulatorMeta, BlendLayer, BlendModeConfig, ClipBinding, ClipBindingRef, ClipView,
-    CompiledLodMask, LocalPose, LocalPoseMut, PoseAccumulatorMut, PoseBlender, PoseWriter,
-    SampleTime, ScaleInheritance, SkeletonView, TrBlock8, Transform, local_to_skinning_matrices,
-    sample_time_from_seconds_f64,
+    CompiledLodMask, DefaultPoseSource, LocalPose, LocalPoseMut, PoseAccumulatorMut, PoseBlender,
+    PoseWriter, SampleTime, ScaleInheritance, SkeletonView, TrBlock8, Transform,
+    local_to_skinning_matrices, sample_time_from_seconds_f64,
 };
 use prepose_cook::{
     BonePrecisionPreset, CookConfig, PrecisionOutcome, RawClip, RawJointTrack, RawKeyframeTrack,
-    RawSkeleton, cook,
+    RawSkeleton, compute_skeleton_hash, cook,
 };
 
 #[test]
@@ -29,6 +29,7 @@ fn recipe_quickstart_cook_sample_and_skin() {
         sample_rate_num: 30,
         sample_rate_den: 1,
         looping: true,
+        default_pose_source: DefaultPoseSource::SkeletonBindPose,
         joints: vec![
             RawJointTrack::default(),
             RawJointTrack {
@@ -68,7 +69,7 @@ fn recipe_quickstart_cook_sample_and_skin() {
     let sk = SkeletonView {
         parents: &skeleton.parents,
         rest_pose: rest_pose.as_ref(),
-        skeleton_hash: view.header().skeleton_hash,
+        skeleton_hash: compute_skeleton_hash(&skeleton),
     };
     let binding = ClipBinding::try_identity(&view, &sk).unwrap();
 
@@ -81,6 +82,8 @@ fn recipe_quickstart_cook_sample_and_skin() {
         &mut local.as_mut(),
     )
     .unwrap();
+    assert_eq!(local.as_ref().translation(1), Vec3::Y * 0.5);
+    assert_eq!(local.as_ref().translation(2), Vec3::Y * 0.5);
 
     // 3. Fast-path LOD skinning matrix export using true model-space inverse bind matrices
     let inv_bind = [

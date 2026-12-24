@@ -200,9 +200,12 @@ pub struct CookConfig {
     pub deduplicate_loop_end_frame: bool,
     /// Distance in meters that raises an extreme translation diagnostic.
     pub rebase_extreme_translation_threshold: f64,
-    /// Subtract the first position on flagged channels. Restore the reported origin externally.
+    /// Subtract the first position of extreme root joints and independent root motion.
+    /// Restore each reported origin externally. Child offsets retain their full
+    /// lever arm and report a zero origin even when they exceed the threshold.
     pub rebase_extreme_translations: bool,
-    /// Include per-segment object-space bounds when available.
+    /// Include per-segment object-space bounds from a sampled envelope with
+    /// curvature margins. This does not prove containment at every instant.
     pub emit_bnds: bool,
     /// Include a breadth-first joint schedule.
     pub emit_bfsl: bool,
@@ -234,6 +237,7 @@ impl Default for CookConfig {
 
 /// Nonfatal changes or input quality warnings.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum CookDiagnostic {
     /// At least one scale component on this joint required flooring.
     ScaleFloored(u16),
@@ -283,6 +287,7 @@ pub struct CookReport {
 }
 /// Invalid input, unrepresentable data or an internal round-trip failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CookError {
     /// Estimated dense working storage exceeds the configured budget.
     WorkingSetExceeded {

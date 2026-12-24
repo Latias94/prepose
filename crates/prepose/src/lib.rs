@@ -97,11 +97,11 @@
 //! | --- | --- |
 //! | [`wire`] | Zero-copy `pclip` v0.1 validation (`ClipView`), bounding spheres, and `BFSL` views |
 //! | [`database`] | Cold/hot tiered streaming directories (`PDB0`) and bulk transform pages (`PBCK`) |
-//! | [`decode`] | Stateless `O(1)` full-pose, [`PoseWriter`], single-joint, and velocity decompression |
+//! | [`decode`] | Stateless `O(1)` time seeking & single-joint queries, `O(joints)` full-pose/[`PoseWriter`]/velocity decompression |
 //! | [`blend`] | 5-backend bit-exact `AoSoA<8>` streaming/batch blending, additive layers, and root blending |
 //! | [`binding`] | Clip-to-skeleton track bindings (`Identity` / `Mapped`) and coverage masks |
 //! | [`pose`] | Owned and borrowed `AoSoA<8>` pose and accumulator operations |
-//! | [`fk`] | Full FK, [`CompiledLodMask`] far-LOD FK, mapped GPU skinning palettes, and DQS export |
+//! | [`fk`] | Full FK, `CompiledLodMask` far-LOD FK, mapped GPU skinning palettes, and DQS export |
 //! | [`root_motion`] | Cycle-aware `f64`-precision SE(3) root motion extraction |
 //! | [`scalar_curves`] | Synchronized Section `[6]` morph target and IK weight curves |
 //! | [`time`] | Exact rational `SampleTime` / `RootTime` clock conversions and sparse frame lookup |
@@ -128,7 +128,7 @@
 //! | Feature | Default | Effect |
 //! | --- | :---: | --- |
 //! | `std` | Yes | Enables `alloc`, `glam/std`, and `verim/std`. |
-//! | `alloc` | via `std` | Enables owning heap buffers (`LocalPose`, `AdditivePose`, `PoseAccumulator`, [`ClipBinding`], `CompiledLodMask::compile`). |
+//! | `alloc` | via `std` | Enables owning heap buffers (`LocalPose`, `AdditivePose`, `PoseAccumulator`, `ClipBinding::Mapped`, `CompiledLodMask`). |
 //! | `bytemuck` | No | Derives `Pod`/`Zeroable` on [`Transform`], [`TrBlock8`], [`ScaleBlock8`], [`BoundingSphere`], and [`DualQuat`]. |
 //! | `serde` | No | Derives `Serialize`/`Deserialize` on value and configuration types (`ClipView` and `DatabaseView` always borrow raw bytes zero-copy). |
 
@@ -163,10 +163,12 @@ pub use database::{
     BulkChunkView, BulkTier, ChunkProvider, DatabaseError, DatabaseLimits, DatabaseView, SampleTier,
 };
 pub use error::{BindError, BlendError, ClipError, FkError, SampleError};
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+pub use fk::CompiledLodMask;
 pub use fk::{
-    CompiledLodMask, local_to_dual_quats, local_to_model, local_to_model_lod,
-    local_to_skinning_affines_mapped, local_to_skinning_matrices,
-    local_to_skinning_matrices_mapped,
+    local_to_dual_quats, local_to_model, local_to_model_lod, local_to_skinning_affines_mapped,
+    local_to_skinning_matrices, local_to_skinning_matrices_mapped,
 };
 pub use format::{
     AdditiveMode, ClipHeader, DefaultPoseSource, DroppedAxis, MAX_JOINTS, MAX_SCALAR_TRACKS,

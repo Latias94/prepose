@@ -25,12 +25,12 @@
 //! ```
 //! use glam::{Quat, Vec3};
 //! use prepose::{
-//!     ClipBinding, ClipView, LocalPose, NO_PARENT, SkeletonView, Transform,
+//!     ClipBinding, ClipView, DefaultPoseSource, LocalPose, NO_PARENT, SkeletonView, Transform,
 //!     sample_time_from_seconds_f64,
 //! };
 //! use prepose_cook::{
 //!     BonePrecisionPreset, CookConfig, PrecisionOutcome, RawClip, RawJointTrack,
-//!     RawKeyframeTrack, RawSkeleton, cook,
+//!     RawKeyframeTrack, RawSkeleton, compute_skeleton_hash, cook,
 //! };
 //!
 //! let skeleton = RawSkeleton {
@@ -45,6 +45,7 @@
 //!     sample_rate_num: 30,
 //!     sample_rate_den: 1,
 //!     looping: true,
+//!     default_pose_source: DefaultPoseSource::SkeletonBindPose,
 //!     joints: vec![
 //!         RawJointTrack::default(),
 //!         RawJointTrack {
@@ -74,12 +75,13 @@
 //! let sk = SkeletonView {
 //!     parents: &skeleton.parents,
 //!     rest_pose: rest.as_ref(),
-//!     skeleton_hash: view.header().skeleton_hash,
+//!     skeleton_hash: compute_skeleton_hash(&skeleton),
 //! };
 //! let binding = ClipBinding::try_identity(&view, &sk)?;
 //! let t = sample_time_from_seconds_f64(view.header(), 0.25)?;
 //! let mut pose = LocalPose::identity(2, false);
 //! view.sample_pose(t, binding.as_ref(), Some(rest.as_ref()), &mut pose.as_mut())?;
+//! assert_eq!(pose.as_ref().translation(1), Vec3::Y * 0.5);
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 //!
@@ -92,7 +94,7 @@
 //!
 //! ```
 //! use glam::{Quat, Vec3};
-//! use prepose::{AdditiveMode, NO_PARENT, Transform};
+//! use prepose::{AdditiveMode, DefaultPoseSource, NO_PARENT, Transform};
 //! use prepose_cook::{
 //!     CookConfig, PrecisionOutcome, RawAdditiveBase, RawClip, RawJointTrack,
 //!     RawKeyframeTrack, RawSkeleton, compute_additive_clip, cook,
@@ -107,6 +109,7 @@
 //!     ..Default::default()
 //! };
 //! let target = RawClip {
+//!     default_pose_source: DefaultPoseSource::SkeletonBindPose,
 //!     joints: vec![
 //!         RawJointTrack::default(),
 //!         RawJointTrack {
@@ -217,33 +220,33 @@ pub fn cook(skeleton: &RawSkeleton, clip: &RawClip, config: &CookConfig) -> Resu
 fn encode(source: &SourceClip) -> Result<CookReport> {
     use optimize::Recovery;
     let mut plan = optimize::optimize(source);
-    let (report, mut failed, mut scalar_failure) =
-        verify::certify(source, pack::pack(source, &plan)?)?;
-    if report.precision_outcome == PrecisionOutcome::Certified || source.closing.is_some() {
-        return Ok(report);
-    }
-    // A shared or wrapped midpoint can exceed the budget even when the two
-    // independent segment searches succeeded. Retry only the affected spans.
-    drop(report);
-    for recovery in [
+    let mut raw_scalars = false;
+    let mut recoveries = [
         Recovery::Full,
         Recovery::Chains,
         Recovery::Folds,
         Recovery::Raw,
-    ] {
-        if !optimize::recover_segments(source, &mut plan, &failed, recovery) {
-            continue;
+    ]
+    .into_iter();
+    loop {
+        let (report, failed, scalar_failure) = verify::certify(source, pack::pack(source, &plan)?)?;
+        if report.precision_outcome == PrecisionOutcome::Certified || source.closing.is_some() {
+            return Ok(report);
         }
-        let (repaired, remaining, scalar) = verify::certify(source, pack::pack(source, &plan)?)?;
-        if repaired.precision_outcome == PrecisionOutcome::Certified {
-            return Ok(repaired);
+        // Independent segment searches omit shared and wrapped midpoints.
+        // Repair scalar streams on their own dense grid before touching joints.
+        if scalar_failure && !raw_scalars {
+            optimize::recover_scalars(source, &mut plan);
+            raw_scalars = true;
+        } else if !recoveries.any(|recovery| {
+            optimize::recover_segments(source, &mut plan, &failed, recovery, raw_scalars)
+        }) {
+            break;
         }
-        failed = remaining;
-        scalar_failure |= scalar;
     }
     // Release global folds too. Never loop if wire sanitization is itself lossy.
     drop(plan);
-    let recovery = optimize::recover_all(source, scalar_failure);
+    let recovery = optimize::recover_all(source, raw_scalars);
     let (report, _, _) = verify::certify(source, pack::pack(source, &recovery)?)?;
     if source.additive_base.is_some() && report.precision_outcome != PrecisionOutcome::Certified {
         return Err(CookError::Verification);
@@ -642,6 +645,74 @@ mod tests {
         }
     }
     #[test]
+    fn scalar_midpoint_rounding_and_wrap_recovery_keep_skeleton_compressed() {
+        let (sk, mut clip) = rig(1);
+        clip.joints[0].translation = Some(Uniform(vec![Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::X]));
+        let u = f32::EPSILON * 0.5;
+        let lo = 1. - u;
+        let hi = 1. + 10. * u;
+        let b = 1. + 6. * u;
+        // Two bits round 1 to lo. The midpoint with b moves by two units.
+        assert_eq!(
+            math::lerp_f32(1., b, 0.5) - math::lerp_f32(lo, b, 0.5),
+            2. * u
+        );
+        let cfg = CookConfig::default();
+        for (wrap, step, keys) in [
+            (false, false, vec![lo, 1., b, hi]),
+            (false, true, vec![lo, 1., b, hi]),
+            (true, false, vec![b, hi, lo, 1.]),
+        ] {
+            clip.looping = wrap;
+            clip.scalars = vec![RawScalarTrack {
+                error_tolerance: Some(u),
+                per_interval_step: Some(vec![false, step, false, false]),
+                ..curve(keys)
+            }];
+            let src = preprocess::prepare(&sk, &clip, &cfg).unwrap();
+            let plan = optimize::optimize(&src);
+            let bits = plan.segments[0].data[3].as_ref().unwrap().bits;
+            if step || wrap {
+                assert_eq!(bits, 2);
+            } else {
+                assert!(bits > 2 && bits < 32);
+            }
+            let (_, failed, scalar) =
+                verify::certify(&src, pack::pack(&src, &plan).unwrap()).unwrap();
+            assert!(failed.iter().all(Vec::is_empty));
+            assert_eq!(scalar, wrap);
+            let r = certified(&sk, &clip, &cfg);
+            let view = prepose::ClipView::parse(&r.bytes).unwrap();
+            assert_eq!(view.segment_desc(0).unwrap().bits_per_frame, 3);
+            let dir = word(&r.bytes, word(&r.bytes, 28) + 5);
+            assert_eq!(
+                word(&r.bytes, dir + 2),
+                if wrap { 32 } else { bits as usize }
+            );
+        }
+    }
+
+    #[test]
+    fn unnormalized_bind_rotation_folds_to_constant() {
+        let (mut sk, mut clip) = rig(1);
+        sk.rest_pose[0].rotation = Quat::from_xyzw(0., 0., 2., 2.);
+        clip.default_pose_source = DefaultPoseSource::SkeletonBindPose;
+        clip.duration_sec = Some(1.);
+        let r = certified(&sk, &clip, &CookConfig::default());
+        assert_eq!(
+            word(&r.bytes, word(&r.bytes, 16)) & 3,
+            format::SubTrackClass::Constant as usize
+        );
+        assert_eq!(
+            prepose::ClipView::parse(&r.bytes)
+                .unwrap()
+                .header()
+                .anim_rot_count,
+            0
+        );
+    }
+
+    #[test]
     fn scalar_classes_modes_and_sparse_transform_masks() {
         let (sk, mut clip) = rig(1);
         clip.joints[0].translation = Some(Uniform((0..75).map(|i| Vec3::X * i as f32).collect()));
@@ -726,6 +797,66 @@ mod tests {
             CookDiagnostic::ExtremeTranslation { joint: Some(0), .. }
         ));
     }
+    #[test]
+    fn child_rebase_warning_preserves_the_parent_lever_arm() {
+        let (sk, mut clip) = rig(2);
+        let offset = Vec3::X * 200_000.;
+        clip.joints[0].rotation = Some(Uniform(vec![
+            Quat::IDENTITY,
+            Quat::from_rotation_z(0.00001),
+        ]));
+        clip.joints[1].translation = Some(Uniform(vec![offset]));
+        clip.root_motion = Some(root_track(vec![200_000., 200_001.], None));
+        let cfg = CookConfig {
+            rebase_extreme_translations: true,
+            ..Default::default()
+        };
+        let src = preprocess::prepare(&sk, &clip, &cfg).unwrap();
+        assert!(src.bones[0].shell > 200_000.);
+        let r = certified(&sk, &clip, &cfg);
+        assert_eq!(
+            r.diagnostics,
+            [
+                CookDiagnostic::ExtremeTranslation {
+                    joint: Some(1),
+                    distance_m: 200_000.,
+                    origin: [0.; 3]
+                },
+                CookDiagnostic::ExtremeTranslation {
+                    joint: None,
+                    distance_m: 200_000. + 1.,
+                    origin: [200_000., 0., 0.]
+                },
+            ]
+        );
+        let view = prepose::ClipView::parse(&r.bytes).unwrap();
+        let t = prepose::SampleTime::new(1, 0);
+        let parent = view.sample_joint(t, 0, None).unwrap();
+        let child = view.sample_joint(t, 1, None).unwrap();
+        assert_eq!(child.translation, offset);
+        assert!((math::quat_mul_vec3(parent.rotation, child.translation).y - 2.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn static_additive_base_counts_against_zero_frame_budget() {
+        let (sk, mut clip) = rig(64);
+        clip.additive_base = Some(RawAdditiveBase::Pose(sk.rest_pose.clone()));
+        for (mode, extra) in [
+            (AdditiveMode::LocalRightMul, 0),
+            (AdditiveMode::MeshSpace, size_of::<error_metric::Affine>()),
+        ] {
+            clip.additive_mode = mode;
+            let bytes = 64 * (size_of::<Transform>() + extra);
+            let cfg = CookConfig {
+                max_working_bytes: bytes - 1,
+                ..Default::default()
+            };
+            assert!(
+                matches!(cook(&sk, &clip, &cfg), Err(CookError::WorkingSetExceeded { estimated_bytes, .. }) if estimated_bytes == bytes as u64)
+            );
+        }
+    }
+
     #[test]
     fn impossible_precision_is_bounded() {
         let (sk, mut clip) = rig(1);
@@ -1041,6 +1172,46 @@ mod tests {
         }
     }
     #[test]
+    fn single_frame_root_interpolates_toward_cycle_override() {
+        let (sk, mut clip) = rig(0);
+        clip.looping = true;
+        clip.root_motion = Some(root_track(vec![5.], Some(4.)));
+        let r = certified(&sk, &clip, &CookConfig::default());
+        let view = prepose::ClipView::parse(&r.bytes).unwrap();
+        assert_eq!(
+            view.sample_root(prepose::SampleTime::new(0, 32768))
+                .unwrap()
+                .0,
+            Vec3::X * 7.
+        );
+    }
+
+    #[test]
+    fn rotated_large_cycle_keeps_seam_and_inverse_in_binary64() {
+        let (sk, mut clip) = rig(0);
+        clip.looping = true;
+        let turn = Quat::from_rotation_z(core::f32::consts::FRAC_PI_2);
+        let mut root = root_track(vec![0., 0.], None);
+        root.rotations = Uniform(vec![turn]);
+        root.cycle_override = Some((Vec3::X * 128., turn));
+        clip.root_motion = Some(root);
+        let r = certified(&sk, &clip, &CookConfig::default());
+        let view = prepose::ClipView::parse(&r.bytes).unwrap();
+        let mid = view
+            .sample_root(prepose::SampleTime::new(1, 32768))
+            .unwrap()
+            .0;
+        assert!(math::vec3_length(mid - Vec3::Y * 64.) < 1e-5);
+        let back = view
+            .sample_root_delta(
+                prepose::RootTime::ZERO,
+                prepose::RootTime::new(-1, prepose::SampleTime::ZERO),
+            )
+            .unwrap();
+        assert!(math::vec3_length(back.translation - Vec3::Y * 128.) < 1e-5);
+    }
+
+    #[test]
     fn root_seam_and_cycles_are_checked_before_shipping() {
         let (sk, mut clip) = rig(0);
         clip.looping = true;
@@ -1099,6 +1270,64 @@ mod tests {
                 .unwrap();
             assert_eq!(x.translation, if f == 9 { Vec3::X } else { Vec3::ZERO });
             assert_eq!(x.scale.x, -cfg.scale_floor);
+        }
+    }
+
+    #[test]
+    fn bounds_capture_quarter_frame_scale_products_in_both_directions() {
+        let (mut sk, mut clip) = rig(4);
+        sk.bone_shell_radii = Some(vec![0.001, 0.001, 0.001, 1.]);
+        for reverse in [false, true] {
+            for (j, joint) in clip.joints.iter_mut().enumerate() {
+                let mut keys = vec![Vec3::ONE, Vec3::splat(0.01)];
+                if (j == 3) != reverse {
+                    keys.reverse();
+                }
+                joint.scale = Some(Uniform(keys));
+            }
+            let report = certified(&sk, &clip, &CookConfig::default());
+            let view = prepose::ClipView::parse(&report.bytes).unwrap();
+            let time = prepose::SampleTime::new(0, if reverse { 49152 } else { 16384 });
+            let radius: f32 = (0..4)
+                .map(|j| view.sample_joint(time, j, None).unwrap().scale.x)
+                .product();
+            assert!(radius > 0.1);
+            assert!(view.segment_bounds(0).unwrap().radius >= radius);
+        }
+    }
+
+    #[test]
+    fn bounds_cover_quarter_turns_hidden_at_the_midpoint() {
+        let (sk, mut clip) = rig(5);
+        for joint in &mut clip.joints[..4] {
+            joint.rotation = Some(Uniform(vec![
+                Quat::IDENTITY,
+                Quat::from_xyzw(0., 0., 1., 0.),
+            ]));
+        }
+        clip.joints[4].translation = Some(Uniform(vec![Vec3::X]));
+        // Four coaxial half turns return the tip to +X at the midpoint.
+        // Both quarter probes move it to the opposite side of the root.
+        for additive in [false, true] {
+            if additive {
+                clip.additive_mode = AdditiveMode::LocalRightMul;
+                clip.additive_base = Some(RawAdditiveBase::Tracks(core::mem::replace(
+                    &mut clip.joints,
+                    vec![RawJointTrack::default(); 5],
+                )));
+                clip.duration_sec = Some(1. / 30.);
+            }
+            let report = certified(&sk, &clip, &CookConfig::default());
+            let sphere = prepose::ClipView::parse(&report.bytes)
+                .unwrap()
+                .segment_bounds(0)
+                .unwrap();
+            for fraction in [0.25, 0.75] {
+                let turn =
+                    math::quat_nlerp(Quat::IDENTITY, Quat::from_xyzw(0., 0., 1., 0.), fraction);
+                let tip = (0..4).fold(Vec3::X, |p, _| math::quat_mul_vec3(turn, p));
+                assert!(math::vec3_length(tip - sphere.center) <= sphere.radius);
+            }
         }
     }
 

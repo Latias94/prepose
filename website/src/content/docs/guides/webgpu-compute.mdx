@@ -3,15 +3,17 @@ title: WebGPU WGSL compute pipeline
 description: Normative Mega-SSBO WGSL decode and BFSL depth-bucketed GPU FK compute shaders verified against CPU on Apple Metal.
 ---
 
-Because `pclip` v0.1 stores every section as 16-byte-aligned little-endian `u32` words with a dual-`u32` LSB bit reader (zero `u64` ops) and optional `BFSL` depth-bucketed FK schedules, raw `pclip` bytes upload directly into a single **WebGPU Mega-SSBO** with zero CPU decompression or repacking.
+Because `pclip` v0.1 stores every clip container as a 16-byte-aligned little-endian `u32` word stream (with `u32`-word-addressed sections), uses a dual-`u32` LSB bit reader (zero `u64` ops), and emits optional `BFSL` depth-bucketed FK schedules, raw validated `pclip` bytes upload directly into a single **WebGPU Mega-SSBO** (`clip_word_offset % 4 == 0`) with zero CPU decompression or repacking.
 
 ## Exported `#![no_std]` shader module (`prepose::shaders`)
 
 `prepose` exports the normative WGSL sources and POD uniform/instance ABI structs with **zero GPU dependencies** (`#![no_std]`, `#![forbid(unsafe_code)]`, optional `bytemuck`):
 
-- `prepose::shaders::PCLIP_DECODE_WGSL` ([`pclip_decode.wgsl`](https://github.com/Latias94/prepose/blob/main/crates/prepose/shaders/pclip_decode.wgsl)): Batched multi-instance Mega-SSBO decoder supporting arbitrary `clip_word_offset`, sparse `resident_mask`, `STEP` holds, all width codes (`0`, `1..=23`, `30`, `31`), uniform/3D scale, `SkeletonBindPose` / `Identity` defaults, Drop-Largest quaternion reconstruction and shortest-arc NLERP into 48-byte ABI-identical `Transform`s.
-- `prepose::shaders::PCLIP_FK_BFSL_WGSL` ([`pclip_fk_bfsl.wgsl`](https://github.com/Latias94/prepose/blob/main/crates/prepose/shaders/pclip_fk_bfsl.wgsl)): Depth-bucketed compute FK driven directly by the `BFSL` metadata TLV — dispatches once per tree depth (`0..=max_depth`) with zero data races, supporting both `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), emitting model and GPU skinning `mat4x4<f32>` palettes.
+- `prepose::shaders::PCLIP_DECODE_WGSL` ([`pclip_decode.wgsl`](https://github.com/Latias94/prepose/blob/main/crates/prepose/shaders/pclip_decode.wgsl)): Batched multi-instance Mega-SSBO decoder supporting 16-byte-aligned clip offsets (`clip_word_offset % 4 == 0`), sparse `resident_mask`, `STEP` holds, all width codes (`0`, `1..=23`, `30`, `31`), uniform/3D scale, `SkeletonBindPose` / `Identity` defaults, Drop-Largest quaternion reconstruction and shortest-arc NLERP into 48-byte ABI-identical `Transform`s.
+- `prepose::shaders::PCLIP_FK_BFSL_WGSL` ([`pclip_fk_bfsl.wgsl`](https://github.com/Latias94/prepose/blob/main/crates/prepose/shaders/pclip_fk_bfsl.wgsl)): Depth-bucketed compute FK driven by the `BFSL` metadata TLV — when the host supplies matching parent indices (strictly shallower parents before children), disjoint per-instance output ranges, and dispatches one pass per depth (`0..=max_depth`), each level executes with zero data races, supporting both `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), emitting model and GPU skinning `mat4x4<f32>` palettes.
 - POD ABI structs: `GpuDecodeInstance` and `GpuFkLevelParams`.
+
+> **WebGPU limit chunking:** When batching large crowds, respect `adapter.limits().max_compute_workgroups_per_dimension` (default `65,535` along the `Y` instance axis) and `max_storage_buffer_binding_size` (default `128 MiB`, lower than CPU `ValidationLimits::max_bytes` `256 MiB`) by splitting dispatches into chunks with adjusted `pose_offset` and pool bindings.
 
 ## Real GPU parity verification (Apple M4 Pro · Metal · `wgpu 31`)
 

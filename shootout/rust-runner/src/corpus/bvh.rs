@@ -81,8 +81,8 @@ impl<'a> Parser<'a> {
         let count = self.token()?.parse::<usize>()?;
         self.expect("Frame")?;
         self.expect("Time")?;
-        let dt = self.number()?;
-        if count == 0 || dt <= 0. || self.channels.is_empty() {
+        let dt = self.token()?.parse::<f64>()?;
+        if count == 0 || !dt.is_finite() || dt <= 0. || self.channels.is_empty() {
             return Err("invalid BVH sampling".into());
         }
         // Snap rounded text timestamps such as .0083333 to an exact stride of four.
@@ -90,20 +90,30 @@ impl<'a> Parser<'a> {
         if !step.is_finite() || step <= 0. {
             return Err("invalid BVH sample step".into());
         }
-        let step = if step.round() >= 1. && (step - step.round()).abs() < 0.001 {
+        let step = if step.round() >= 1. && (step - step.round()).abs() <= 1e-5 * step {
             step.round()
         } else {
             step
         };
-        let frames =
-            (((count - 1) as f32 / step).floor() + 1.).clamp(8., MAX_FRAMES as f32) as usize;
+        // Keep NTSC rates distinct from 30 Hz. Snap only near-integral grid
+        // positions so rounded decimal frame times retain aligned endpoints.
+        let snap = |x: f64| {
+            if (x - x.round()).abs() <= 1e-7 * x {
+                x.round()
+            } else {
+                x
+            }
+        };
+        let last = (count - 1) as f64;
+        let frames = (snap(last / step).floor() + 1.).clamp(8., MAX_FRAMES as f64) as usize;
+        let source_time = |frame: usize| snap(frame as f64 * step).min(last);
         let mut keys = Vec::with_capacity(frames * self.rig.rest.len());
         let mut prev = self.rig.rest.clone();
         let mut next = prev.clone();
         let mut frame = 0;
         for f in 0..count {
-            let time = (frame as f32 * step).min((count - 1) as f32);
-            let needed = frame < frames && (f as f32) >= time.floor();
+            let time = source_time(frame);
+            let needed = frame < frames && (f as f64) >= time.floor();
             if needed {
                 next.copy_from_slice(&self.rig.rest);
             }
@@ -129,17 +139,17 @@ impl<'a> Parser<'a> {
                 t.rotation = unit(t.rotation);
             }
             while frame < frames {
-                let t = (frame as f32 * step).min((count - 1) as f32);
-                if t > f as f32 {
+                let t = source_time(frame);
+                if t > f as f64 {
                     break;
                 }
-                if t == f as f32 {
+                if t == f as f64 {
                     keys.extend_from_slice(&next);
                 } else {
                     keys.extend(prev.iter().zip(&next).map(|(a, b)| {
                         Transform::new(
-                            math::vec3_lerp(a.translation, b.translation, t.fract()),
-                            spherical(a.rotation, b.rotation, t.fract()),
+                            math::vec3_lerp(a.translation, b.translation, t.fract() as f32),
+                            spherical(a.rotation, b.rotation, t.fract() as f32),
                             Vec3::ONE,
                         )
                     }));
@@ -172,6 +182,23 @@ pub(super) fn load(path: &Path, export: &mut Export) -> Result<()> {
 mod tests {
     use super::*;
     use glam::EulerRot;
+
+    #[test]
+    fn aligned_25hz_and_ntsc_endpoints_survive_resampling() {
+        for (dt, count, expected) in [("0.04", 26, 31), ("0.033366666", 1001, 1002)] {
+            let mut text = format!(
+                "HIERARCHY ROOT Base {{ OFFSET 0 0 0 CHANNELS 1 Xposition }} MOTION Frames: {count} Frame Time: {dt}"
+            );
+            for f in 0..count {
+                text.push_str(&format!(" {f}"));
+            }
+            let (_, keys) = parse(&text).unwrap();
+            assert_eq!(keys.len(), expected);
+            assert_eq!(keys.last().unwrap().translation.x, (count - 1) as f32);
+            let first = 1. / (dt.parse::<f64>().unwrap() * 30.);
+            assert_eq!(keys[1].translation.x, first as f32);
+        }
+    }
 
     #[test]
     fn six_intrinsic_orders_and_cmu_stride() {

@@ -19,7 +19,7 @@ prepose-cook = { path = "../crates/prepose-cook" }
 glam = { version = "0.34", features = ["std", "bytemuck"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 wgpu = { version = "31", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"] }
-pollster = "0.4"
+pollster = "1.0"
 naga = { version = "31", features = ["wgsl-in"] }
 
 [profile.dev]

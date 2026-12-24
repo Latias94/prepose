@@ -2,8 +2,14 @@
 use super::*;
 use RawKeyframeTrack::Uniform;
 
-/// Build uniform additive joint tracks that reconstruct `target` at its sample
-/// times when applied to `base` at weight one by [`prepose::PoseBlender`].
+/// Build uniform f32 additive deltas for applying `target` over `base` at
+/// weight one with [`prepose::PoseBlender`].
+///
+/// [`cook`] certifies the encoded f32 delta clip against its supplied base.
+/// Extreme base translations can cause cancellation when reconstructing small
+/// target offsets. [`CookConfig::scale_floor`] acts on the ratios, so choose
+/// it below the smallest required magnitude. A nonzero ratio below the wire
+/// cutoff returns [`CookError::Overflow`].
 ///
 /// `target` must be an absolute clip. Missing target channels follow its
 /// default pose source. Missing base channels follow the skeleton rest pose.
@@ -23,12 +29,15 @@ pub fn compute_additive_clip(
             "expected an absolute target and an additive mode",
         ));
     }
-    let config = CookConfig {
-        scale_floor: prepose::format::SUBNORMAL_CUTOFF,
-        ..Default::default()
-    };
-    let src = preprocess::prepare(skeleton, target, &config)?;
-    let samples = preprocess::BaseSamples::new(skeleton, base, target, src.n, false)?;
+    let config = CookConfig::default();
+    let src = preprocess::prepare_target(skeleton, target, &config)?;
+    let samples =
+        preprocess::BaseSamples::new(skeleton, base, target, src.n, false).map_err(|error| {
+            match error {
+                CookError::Invalid(reason) => CookError::InvalidInput(reason),
+                other => other,
+            }
+        })?;
     let mut models = vec![(Quat::IDENTITY, Quat::IDENTITY); src.bones.len()];
     let mut joints = Vec::with_capacity(src.bones.len());
     let mut rotations: Vec<_> = (0..src.bones.len())
@@ -58,7 +67,11 @@ pub fn compute_additive_clip(
             let a = samples.pose(2 * f)[j];
             let t = z.translation - a.translation;
             let s = z.scale / a.scale;
-            if !t.is_finite() || !s.is_finite() {
+            if !t.is_finite()
+                || !s.is_finite()
+                || (0..3)
+                    .any(|i| z.scale[i] != 0. && s[i].abs() < prepose::format::SUBNORMAL_CUTOFF)
+            {
                 return Err(CookError::Overflow);
             }
             translation.push(t);
@@ -86,3 +99,41 @@ pub fn compute_additive_clip(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn authoring_checks_base_and_delta_scale_range() {
+    let sk = RawSkeleton {
+        parents: vec![prepose::NO_PARENT],
+        rest_pose: vec![Transform::IDENTITY],
+        ..Default::default()
+    };
+    let cutoff = prepose::format::SUBNORMAL_CUTOFF;
+    let author = |base: f32, target: f32| {
+        let base = RawAdditiveBase::Pose(vec![Transform {
+            scale: Vec3::new(base, 1., 1.),
+            ..Transform::IDENTITY
+        }]);
+        let target = RawClip {
+            joints: vec![RawJointTrack {
+                scale: Some(Uniform(vec![Vec3::splat(target)])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        compute_additive_clip(&sk, &base, &target, AdditiveMode::LocalRightMul)
+    };
+    for base in [0., f32::NAN, f32::INFINITY] {
+        assert!(matches!(author(base, 1.), Err(CookError::InvalidInput(_))));
+    }
+    for (base, target) in [
+        (2., cutoff),
+        (-2., cutoff),
+        (f32::MAX, cutoff),
+        (1., cutoff * 0.5),
+    ] {
+        assert!(matches!(author(base, target), Err(CookError::Overflow)));
+    }
+    assert!(author(2., 2. * cutoff).is_ok());
+    assert!(author(2., 0.).is_ok());
+}

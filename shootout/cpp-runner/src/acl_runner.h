@@ -41,6 +41,12 @@ struct ReleaseTracks {
   }
 };
 
+inline auto clamped_acl_settings() {
+  auto settings = acl::get_default_compression_settings();
+  settings.optimize_loops = false;
+  return settings;
+}
+
 inline Metrics run_acl(const Clip& c, const Schedule& s, const fs::path& dir) {
   acl::ansi_allocator allocator;
   acl::track_array_vqvf tracks(allocator, c.n);
@@ -56,7 +62,7 @@ inline Metrics run_acl(const Clip& c, const Schedule& s, const fs::path& dir) {
     for (uint32_t f = 0; f < c.frames; ++f) tracks[j][f] = vqv(c.keys[f * c.n + j]);
   }
   tracks.set_looping_policy(acl::sample_looping_policy::clamp);
-  const auto settings = acl::get_default_compression_settings();
+  const auto settings = clamped_acl_settings();
   Metrics m;
   auto compressed = s.cook(
       [&] {
@@ -107,3 +113,24 @@ inline Metrics run_acl(const Clip& c, const Schedule& s, const fs::path& dir) {
   });
   return m;
 }
+
+#ifdef PREPOSE_ACL_SELF_TEST
+inline void test_acl_clamped_endpoint() {
+  acl::ansi_allocator allocator;
+  acl::track_array_vqvf tracks(allocator, 1);
+  acl::track_desc_transformf desc;
+  desc.output_index = 0;
+  tracks[0] = acl::track_vqvf::make_reserve(desc, allocator, 3, 30.f);
+  tracks[0][0] = tracks[0][2] = vqv({0, 0, 0, 0, 0, 0, 1, 1, 1, 1});
+  tracks[0][1] = vqv({1, 0, 0, 0, 0, 0, 1, 1, 1, 1});
+  tracks.set_looping_policy(acl::sample_looping_policy::clamp);
+  acl::compressed_tracks* result = nullptr;
+  acl::output_stats stats;
+  auto error = acl::compress_track_list(allocator, tracks, clamped_acl_settings(), result, stats);
+  if (error.any()) throw std::runtime_error(error.c_str());
+  std::unique_ptr<acl::compressed_tracks, ReleaseTracks> compressed(result, {&allocator});
+  check(compressed->get_looping_policy() == acl::sample_looping_policy::clamp &&
+            compressed->get_num_samples_per_track() == 3,
+        "ACL removed the duplicate endpoint of a clamped clip");
+}
+#endif

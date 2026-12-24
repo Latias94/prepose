@@ -7,10 +7,10 @@ The [v0.1 measurements](https://github.com/Latias94/prepose#measured-performance
 
 ## Single-character kernels (65 joints, 120 frames @ 30 Hz)
 
-| Operation | Median | Work |
+| Operation | Criterion Estimate | Work |
 | --- | ---: | --- |
-| `sample_joint` | **12.6 ns** | $O(1)$ single-joint local transform (`28.7 ns` on animated tracks) |
-| `local_to_model_lod` | **165.5 ns** | 16 active joints with compiled ancestors |
+| `sample_joint` | **12.6 ns** | $O(1)$ constant joint 37 (`28.7 ns` on animated tracks) |
+| `local_to_model_lod` | **165.5 ns** | 17 active joints (`0..=16`) with compiled ancestors |
 | `PoseBlender::blend_layers` | **388.9 ns** | Four layers, NEON Auto, **8.5×** vs Scalar4 (`3.31 µs`) |
 | `sample_pose`, random scrub | **528.2 ns** | Stateless Motion Matching seeks (4/8-wide SIMD, zero redundant re-norm) |
 | `sample_pose_writer` | **528.3 ns** | Direct AoS `[Transform]` sink, zero staging copy |
@@ -19,13 +19,13 @@ The [v0.1 measurements](https://github.com/Latias94/prepose#measured-performance
 | `local_to_skinning_matrices` | **950.5 ns** | 65 joints and full `Mat4` palette |
 | `local_to_dual_quats` | **2.98 µs** | Rigid checks and signed continuity |
 
-Random and sequential medians stay flat (`528.2` vs `541.8 ns`), confirming stateless seeking. For a single attachment, `sample_joint` returns a local transform; add ancestor FK when budgeting its world position.
+Random and sequential estimates stay flat (`528.2` vs `541.8 ns`, Criterion slope estimates), confirming stateless seeking. For a single attachment, `sample_joint` returns a local transform; add ancestor FK when budgeting its world position.
 
 ## Cold-cache crowd scaling (single CPU core)
 
-To avoid L1-cache illusions, `benches/crowd.rs` streams from a **2.08 MB bank of 16 distinct 65-joint × 120-frame full-TRS stress clips** (animating all 65 translations and all 65 non-uniform 3D scales at `0.01 mm` contact precision) into per-character pose and matrix buffers on a single thread:
+To avoid L1-cache illusions, `benches/crowd.rs` streams from a **2.08 MB bank of 16 distinct 65-joint × 120-frame full-TRS stress clips** (animating all 65 translations and all 64 non-root non-uniform 3D scales at `0.01 mm` contact precision) into per-character pose and matrix buffers on a single thread:
 
-| Active characters | Full pipeline (`2× sample` + 2-layer blend + 65j skinning) | Far-LOD fast lane (`1× sample` + 16j LOD FK) |
+| Active characters | Full pipeline (`2× sample` + 2-layer blend + 65j skinning) | Far-LOD fast lane (`1× sample` + 17j LOD FK) |
 | ---: | ---: | ---: |
 | 500 | **3.04 ms/frame** (164.7 K/s) | **1.21 ms/frame** (414.2 K/s) |
 | 1,000 | **6.08 ms/frame** (164.6 K/s) | **2.39 ms/frame** (419.2 K/s) |
@@ -69,4 +69,6 @@ cargo bench -p prepose-bench --bench crowd
 # True WebAssembly execution parity (portable Scalar4 and +simd128 Wasm128)
 cargo build -p prepose-bench --no-default-features --bin wasi_parity --target wasm32-wasip1 --release
 node scripts/run_wasi_parity.mjs target/wasm32-wasip1/release/wasi_parity.wasm --expect-wide4 Scalar4
+RUSTFLAGS="-C target-feature=+simd128" cargo build -p prepose-bench --no-default-features --bin wasi_parity --target wasm32-wasip1 --release
+node scripts/run_wasi_parity.mjs target/wasm32-wasip1/release/wasi_parity.wasm --expect-wide4 Wasm128
 ```

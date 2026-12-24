@@ -13,33 +13,12 @@
 use glam::{Affine3A, Quat, Vec3};
 use prepose::{
     ClipBinding, ClipView, CompiledLodMask, DefaultPoseSource, JointVelocity, LocalPose, NO_PARENT,
-    PoseWriter, ScaleInheritance, SkeletonView, Transform, local_to_model_lod,
-    sample_time_from_seconds_f64,
+    ScaleInheritance, SkeletonView, Transform, local_to_model_lod, sample_time_from_seconds_f64,
 };
 use prepose_cook::{
-    CookConfig, PrecisionOutcome, RawClip, RawJointTrack, RawKeyframeTrack, RawSkeleton, cook,
+    CookConfig, PrecisionOutcome, RawClip, RawJointTrack, RawKeyframeTrack, RawSkeleton,
+    compute_skeleton_hash, cook,
 };
-
-/// Example host-owned AoS sink (e.g. writing directly into an `afterpose::Pose`
-/// or ECS component slice without an intermediate `AoSoA<8>` copy).
-struct HostAosSink<'a>(&'a mut [Transform]);
-
-impl PoseWriter for HostAosSink<'_> {
-    #[inline]
-    fn write_rotation(&mut self, joint: usize, rotation: Quat) {
-        self.0[joint].rotation = rotation;
-    }
-
-    #[inline]
-    fn write_translation(&mut self, joint: usize, translation: Vec3) {
-        self.0[joint].translation = translation;
-    }
-
-    #[inline]
-    fn write_scale(&mut self, joint: usize, scale: Vec3) {
-        self.0[joint].scale = scale;
-    }
-}
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     // 8-joint rig:
@@ -91,30 +70,31 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let sk = SkeletonView {
         parents: &skeleton.parents,
         rest_pose: rest_pose.as_ref(),
-        skeleton_hash: view.header().skeleton_hash,
+        skeleton_hash: compute_skeleton_hash(&skeleton),
     };
     let binding = ClipBinding::try_identity(&view, &sk)?;
     let t = sample_time_from_seconds_f64(view.header(), 0.65)?;
 
-    // Near-field hero path A: zero-staging-buffer AoS write directly for downstream IK.
+    // Near-field hero path: single-pass direct AoS `[Transform]` + `[JointVelocity]` decode
+    // (zero staging buffer; 48-byte `Transform` matches `afterpose::Transform` ABI).
     let mut aos_locals = [Transform::IDENTITY; 8];
-    view.sample_pose_writer(
+    let mut velocities = [JointVelocity::ZERO; 8];
+    view.sample_pose_writer_with_velocity(
         t,
         binding.as_ref(),
         Some(rest_pose.as_ref()),
-        &mut HostAosSink(&mut aos_locals),
+        &mut aos_locals[..],
+        &mut velocities[..],
     )?;
     assert_eq!(core::mem::size_of::<Transform>(), 48);
 
-    // Near-field hero path B: sample AoSoA<8> pose + parent-frame analytic velocities.
+    // Far-LOD crowd path: decode into AoSoA<8> and evaluate only the torso/head chain [0, 1, 2, 3].
     let mut local = LocalPose::identity(8, false);
-    let mut velocities = [JointVelocity::ZERO; 8];
-    view.sample_with_velocity(
+    view.sample_pose(
         t,
         binding.as_ref(),
         Some(rest_pose.as_ref()),
         &mut local.as_mut(),
-        &mut velocities[..],
     )?;
     assert_eq!(aos_locals[3].rotation, local.as_ref().rotation(3));
 

@@ -131,15 +131,52 @@ fn safe_norm(q: vec4f, fallback: vec4f) -> vec4f {
     return h / sqrt(quat_dot(h, h));
 }
 
+const INV_MAX_BITS: array<u32, 24> = array<u32, 24>(
+    0x00000000u,
+    0x3f800000u,
+    0x3eaaaaabu,
+    0x3e124925u,
+    0x3d888889u,
+    0x3d042108u,
+    0x3c820821u,
+    0x3c010204u,
+    0x3b808081u,
+    0x3b004020u,
+    0x3a802008u,
+    0x3a001002u,
+    0x39800801u,
+    0x39000400u,
+    0x38800200u,
+    0x38000100u,
+    0x37800080u,
+    0x37000040u,
+    0x36800020u,
+    0x36000010u,
+    0x35800008u,
+    0x35000004u,
+    0x34800002u,
+    0x34000001u,
+);
+
 fn reconstruct(v: vec3f, tag: u32) -> vec4f {
-    let r = ((1.0 - v.x*v.x) - v.y*v.y) - v.z*v.z;
-    let d = sqrt(max(0.0, r));
+    let av = abs(v);
+    let m = max(max(av.x, av.y), av.z);
+    var r = -1.0;
+    if m < 1.0 {
+        r = ((1.0 - v.x * v.x) - v.y * v.y) - v.z * v.z;
+    }
+    let d = select(0.0, sqrt(r), r > 0.0);
     var q = vec4f(v, d);
     switch tag {
         case 1u: { q = vec4f(d, v); }
         case 2u: { q = vec4f(v.x, d, v.yz); }
         case 3u: { q = vec4f(v.xy, d, v.z); }
         default: {}
+    }
+    // Match CPU quat_reconstruct_dropped: skip extra normalization when r > 0.0
+    // so near-90deg dot products never flip shortest-arc sign relative to CPU.
+    if r > 0.0 {
+        return q;
     }
     return safe_norm(q, IDENTITY);
 }
@@ -225,7 +262,14 @@ fn endpoint_value(base: u32, e: Endpoint, f: Field) -> vec4f {
             value = f32(code) * (1.0 / 65535.0);
         } else {
             let code = read_lsb_bits(stream, bit + width*i, width);
-            value = f32(code) * (1.0 / f32((1u << width) - 1u));
+            let max_code = (1u << width) - 1u;
+            if code == 0u {
+                value = 0.0;
+            } else if code == max_code {
+                value = 1.0;
+            } else {
+                value = f32(code) * bitcast<f32>(INV_MAX_BITS[width]);
+            }
             if ranges != 0u {
                 let lo = f32(byte_at(base + ranges, slot + i)) * (1.0 / 255.0);
                 let extent = f32(byte_at(base + ranges, slot + f.k + i)) * (1.0 / 255.0);
@@ -251,14 +295,7 @@ fn sample_channel(p: GpuDecodeInstance, joint: u32, channel: u32, time: Interval
     if track.kind == 1u { return constant_value(p, channel, track.constants, k); }
     let field = field_for(base, channel, track.animated, k);
     let a = endpoint_value(base, time.left, field);
-    if track.hold { return a; }
-    if time.alpha == 0.0 {
-        // The CPU still normalizes NLERP at an integer frame with a successor.
-        if field.rotation && (time.left.desc != time.right.desc || time.left.rank != time.right.rank) {
-            return safe_norm(a, a);
-        }
-        return a;
-    }
+    if track.hold || time.alpha == 0.0 { return a; }
     var b = endpoint_value(base, time.right, field);
     if field.rotation && quat_dot(a, b) < 0.0 { b = -b; }
     let h = (1.0 - time.alpha) * a + time.alpha * b;

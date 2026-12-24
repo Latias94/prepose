@@ -10,7 +10,7 @@ Deterministic offline skeletal animation compressor, normalized V2 bit-rate opti
 - **Pure in-memory input**: Zero DCC parser dependencies (`RawSkeleton` + `RawClip` accept uniform or sparse `Linear` / `Step` / `CubicSpline` tracks).
 - **Layered precision budgets**: `StandardLimb` (0.1 mm), `PrecisionContact` (0.01 mm for feet/pelvis), `SocketAttachment` (enlarged weapon/eye/camera shell), and `Cosmetic` (1.0 mm) evaluated under a continuous-sphere spectral error bound.
 - **Base-pose-aware additive cooking**: `compute_additive_clip` and `RawClip::additive_base` (`RawAdditiveBase::Pose` / `Tracks`) optimize error on the composed `base ⊕ additive` model-space pose and certify real blending at weights `1.0` and `0.5`.
-- **Cold/hot streaming banks**: `build_database` packs clip collections into a compact `PDB0` hot directory + streamable `PBCK` bulk pages with certified full-resident quality and hot-fallback bounds.
+- **Cold/hot streaming banks**: `build_database` packs clip collections into a compact `PDB0` hot directory + streamable `PBCK` bulk pages with certified full-resident quality, per-clip diagnostics, and measured hot-fallback error reporting.
 - **Real runtime certification**: Final bytes are validated and decoded through `prepose::ClipView::parse` and `prepose::local_to_model` before returning `PrecisionOutcome::Certified`.
 - **Deterministic parallelism**: `rayon` (enabled by default) produces 100% byte-identical output to single-threaded builds (`--no-default-features`).
 

@@ -9,12 +9,12 @@ Use the [tool dependencies](../installation/) and paste the three blocks into on
 ```rust
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use prepose::{
-    ClipBinding, ClipView, LocalPose, ScaleInheritance, SkeletonView, Transform,
+    ClipBinding, ClipView, DefaultPoseSource, LocalPose, ScaleInheritance, SkeletonView, Transform,
     local_to_skinning_matrices, sample_time_from_seconds_f64,
 };
 use prepose_cook::{
     BonePrecisionPreset, CookConfig, PrecisionOutcome, RawClip, RawJointTrack,
-    RawKeyframeTrack, RawSkeleton, cook,
+    RawKeyframeTrack, RawSkeleton, compute_skeleton_hash, cook,
 };
 
 fn main() {
@@ -33,6 +33,7 @@ fn main() {
         sample_rate_num: 30,
         sample_rate_den: 1,
         looping: true,
+        default_pose_source: DefaultPoseSource::SkeletonBindPose,
         joints: vec![
             RawJointTrack::default(),
             RawJointTrack {
@@ -78,7 +79,7 @@ Keep the bytes alive for the entire borrow. This example uses the same skeleton 
     let sk = SkeletonView {
         parents: &skeleton.parents,
         rest_pose: rest_pose.as_ref(),
-        skeleton_hash: view.header().skeleton_hash,
+        skeleton_hash: compute_skeleton_hash(&skeleton),
     };
     let binding = ClipBinding::try_identity(&view, &sk).unwrap();
 
@@ -91,6 +92,8 @@ Keep the bytes alive for the entire borrow. This example uses the same skeleton 
         &mut local.as_mut(),
     )
     .unwrap();
+    assert_eq!(local.as_ref().translation(1), Vec3::Y * 0.5);
+    assert_eq!(local.as_ref().translation(2), Vec3::Y * 0.5);
 
 ```
 

@@ -24,7 +24,7 @@ pose.mutate_locals_all(|locals| {
 });
 ```
 
-Match `glam` versions, parent ordering, coordinate conventions and joint counts. A single unblended clip can call `view.sample_pose_writer` with the sink directly. Use the receiving pose's mutation API so cached models become dirty. Set the character root from the controller and refresh models before spatial constraints read them.
+Match `glam` versions, parent ordering, coordinate conventions, joint counts, and scale-inheritance mode (`afterpose::Pose` uses `ScaleInheritance::FullAffine`; clips cooked with `IgnoreParentScale` require matching scale compensation before direct handoff). A single unblended clip can call `view.sample_pose_writer` (or `view.sample_pose_writer_with_velocity` to capture poses and velocities in a single pass) directly with the sink. Use the receiving pose's mutation API so cached models become dirty. Set the character root from the controller and refresh models before spatial constraints read them.
 
 ## Feed a transition
 

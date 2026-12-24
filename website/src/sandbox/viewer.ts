@@ -115,7 +115,11 @@ export function viewer(canvas: HTMLCanvasElement, inspect: (id: number, pin: boo
     ctx.lineWidth = stroke;
     ctx.stroke();
   }
-  return function draw(frame: Frame, parents: Uint16Array, limit: number, stretch: boolean) {
+  return {
+    clear() {
+      points = [];
+    },
+    draw(frame: Frame, parents: Uint16Array, limit: number, stretch: boolean) {
     if (!width || !height) return;
     ctx.clearRect(0, 0, width, height);
     const cy = Math.cos(yaw),
@@ -222,5 +226,6 @@ export function viewer(canvas: HTMLCanvasElement, inspect: (id: number, pin: boo
       ctx.font = '12px monospace';
       ctx.fillText(`#${frame.joint}`, focus.x + 16, focus.y - 10);
     }
+    },
   };
 }

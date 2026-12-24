@@ -17,7 +17,7 @@ view.sample_scalars(to.time, &mut weights)?;
 
 This example assumes both optional sections exist. Check `has_root_motion()` and `has_scalar_curves()` before sampling. Use ticks for exact rational floor conversion. The `*_from_seconds_f64` helpers round to the nearest subframe with carry. Non-looping time clamps at the endpoints.
 
-For root trajectory `X`, let `R(t) = inverse(X(0)) * X(t)` and cycle displacement `C = inverse(X(0)) * X(N)`. The delta is `inverse(R(from)) * C^(to.cycle - from.cycle) * R(to)`. The runtime composes SE(3) in `f64` before narrowing. Apply the result in the starting root axes. Multiplying one translation by a cycle count would lose the turn on every lap.
+For root trajectory `X`, let `R(t) = inverse(X(0)) * X(t)` and cycle displacement `C = inverse(X(0)) * X(N)`. When `RawRootMotion::cycle_override` is `None`, `prepose-cook` derives `C` from the last authored keyframe; for looping clips whose exported last key is not a redundant closing duplicate of frame 0 (so `X(N)` differs from the final stored key), supply `cycle_override` explicitly so the wrap interval continues moving smoothly instead of holding across the closing frame. The delta is `inverse(R(from)) * C^(to.cycle - from.cycle) * R(to)`. The runtime composes SE(3) in `f64` before narrowing. Apply the result in the starting root axes. Multiplying one translation by a cycle count would lose the turn on every lap.
 
 ## Crossfade travel
 

@@ -505,7 +505,10 @@ pub struct SegmentDesc {
 
 /// Compute the exact bit count consumed per stored frame by a format byte.
 ///
-/// Returns `None` if the format byte is invalid for the given channel kind.
+/// Returns `None` if the format byte or component count is invalid for the given channel kind
+/// (rotations require `components == 3`, non-rotations require `components == 1` or `3`,
+/// `WIDTH_SEG_CONST` requires `multi_segment == true`, and `WIDTH_QUAT_F32` requires
+/// `is_rotation == true` with `dropped == 0`).
 #[inline]
 pub const fn format_byte_bits(
     format_byte: u8,
@@ -514,6 +517,13 @@ pub const fn format_byte_bits(
     multi_segment: bool,
 ) -> Option<u32> {
     if (format_byte & 0x80) != 0 {
+        return None;
+    }
+    if is_rotation {
+        if components != 3 {
+            return None;
+        }
+    } else if components != 1 && components != 3 {
         return None;
     }
     let width = format_byte & 0x1F;
@@ -528,14 +538,14 @@ pub const fn format_byte_bits(
             }
             Some(0)
         }
-        1..=WIDTH_MAX_QUANT => Some(components * (width as u32)),
+        1..=WIDTH_MAX_QUANT => components.checked_mul(width as u32),
         WIDTH_QUAT_F32 => {
             if !is_rotation || dropped != 0 {
                 return None;
             }
             Some(128)
         }
-        WIDTH_RAW => Some(components * 32),
+        WIDTH_RAW => components.checked_mul(32),
         _ => None,
     }
 }
@@ -658,4 +668,27 @@ pub fn compute_content_hash(bytes: &[u8]) -> u32 {
         crc = crc32c_byte(crc, byte);
     }
     !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_byte_bits_rejects_invalid_component_counts_and_overflow() {
+        assert_eq!(format_byte_bits(WIDTH_RAW, false, u32::MAX, true), None);
+        assert_eq!(format_byte_bits(WIDTH_RAW, true, 1, true), None);
+        assert_eq!(format_byte_bits(WIDTH_RAW, true, 4, true), None);
+        assert_eq!(format_byte_bits(WIDTH_RAW, false, 2, true), None);
+        assert_eq!(format_byte_bits(WIDTH_RAW, false, 1, true), Some(32));
+        assert_eq!(format_byte_bits(WIDTH_RAW, false, 3, true), Some(96));
+        assert_eq!(format_byte_bits(WIDTH_RAW, true, 3, true), Some(96));
+        assert_eq!(format_byte_bits(WIDTH_QUAT_F32, true, 3, false), Some(128));
+        assert_eq!(
+            format_byte_bits(WIDTH_QUAT_F32 | (1 << 5), true, 3, false),
+            None
+        );
+        assert_eq!(format_byte_bits(WIDTH_SEG_CONST, true, 3, false), None);
+        assert_eq!(format_byte_bits(WIDTH_SEG_CONST, true, 3, true), Some(0));
+    }
 }

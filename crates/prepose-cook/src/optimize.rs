@@ -100,7 +100,11 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool, raw_scalars: bool) 
         for k in [R, T, S] {
             let tr = &mut tracks[k * count + j];
             let default = channel(b.raw_default, k);
-            let allow_default = k != S || !b.scale_default_floored;
+            let allow_default = match k {
+                R => b.raw_default.rotation == b.default.rotation,
+                S => !b.scale_default_floored,
+                _ => true,
+            };
             if allow_default && tr.values.iter().all(|&v| v == default) {
                 continue;
             }
@@ -546,16 +550,23 @@ fn segment(
         }
         let segment = tr.segment(src, i);
         let mut enc = Encoded::default();
+        let orig = &curve.values[span.clone()];
+        let fits = |a: f32, b: f32| (f64::from(a) - f64::from(b)).abs() <= curve.tolerance;
         for w in segment.widths() {
             if raw_scalars && w != WIDTH_RAW {
                 continue;
             }
             segment.encode_into(w, &mut enc, &mut values);
             if w == WIDTH_RAW
-                || values
-                    .iter()
-                    .zip(&curve.values[span.clone()])
-                    .all(|(v, &x)| (v[0] as f64 - x as f64).abs() <= curve.tolerance)
+                || values.iter().enumerate().all(|(f, v)| {
+                    fits(v[0], orig[f])
+                        && (f + 1 == n
+                            || curve.step[span.start + f]
+                            || fits(
+                                math::lerp_f32(v[0], values[f + 1][0], 0.5),
+                                math::lerp_f32(orig[f], orig[f + 1], 0.5),
+                            ))
+                })
             {
                 data[id] = Some(enc);
                 break;
@@ -623,11 +634,23 @@ fn store_raw(
     }
 }
 
+pub(crate) fn recover_scalars(src: &SourceClip, plan: &mut Plan) {
+    let mut values = Vec::new();
+    for (id, tr) in plan.tracks.iter().enumerate().skip(3 * src.bones.len()) {
+        if tr.class == Class::Animated {
+            for (i, block) in plan.segments.iter_mut().enumerate() {
+                store_raw(src, tr, i, block, id, &mut values);
+            }
+        }
+    }
+}
+
 pub(crate) fn recover_segments(
     src: &SourceClip,
     plan: &mut Plan,
     failed: &[Vec<usize>],
     recovery: Recovery,
+    raw_scalars: bool,
 ) -> bool {
     let mut changed = false;
     let count = src.bones.len();
@@ -639,7 +662,7 @@ pub(crate) fn recover_segments(
         match recovery {
             Recovery::Full => {
                 if plan.segments[i].mask != full_resident_mask(src.span(i).len() as u8) {
-                    plan.segments[i] = segment(src, &plan.tracks, i, Search::Full, false);
+                    plan.segments[i] = segment(src, &plan.tracks, i, Search::Full, raw_scalars);
                     changed = true;
                 }
             }
@@ -669,7 +692,7 @@ pub(crate) fn recover_segments(
                 }
             }
             Recovery::Raw => {
-                plan.segments[i] = segment(src, &plan.tracks, i, Search::Raw, false);
+                plan.segments[i] = segment(src, &plan.tracks, i, Search::Raw, raw_scalars);
                 changed = true;
             }
         }

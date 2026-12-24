@@ -8,6 +8,29 @@ use glam::{Quat, Vec3, Vec4};
 use prepose::{NO_PARENT, Transform};
 use std::{fs, path::Path};
 
+fn relative_buffer_uri(uri: &str) -> Result<String> {
+    let mut bytes = uri.bytes();
+    let mut decoded = Vec::with_capacity(uri.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let mut digit = || {
+                bytes
+                    .next()
+                    .and_then(|b| char::from(b).to_digit(16))
+                    .ok_or("invalid URI escape")
+            };
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            byte
+        });
+    }
+    let path = String::from_utf8(decoded)?;
+    if !Path::new(&path).is_relative() || path.contains([':', '\\', '\0']) {
+        return Err("expected relative glTF buffer URI".into());
+    }
+    Ok(path)
+}
+
 fn buffers(path: &Path, root: &Path, doc: &mut ::gltf::Gltf) -> Result<Vec<Vec<u8>>> {
     let mut data = vec![];
     for buffer in doc.document.buffers() {
@@ -20,7 +43,11 @@ fn buffers(path: &Path, root: &Path, doc: &mut ::gltf::Gltf) -> Result<Vec<Vec<u
                 base64::decode(b64)?
             }
             Source::Uri(uri) => {
-                let file = path.parent().unwrap().join(uri).canonicalize()?;
+                let file = path
+                    .parent()
+                    .unwrap()
+                    .join(relative_buffer_uri(uri)?)
+                    .canonicalize()?;
                 if !file.starts_with(root) || !file.is_file() {
                     return Err("external buffer outside corpus".into());
                 }
@@ -212,6 +239,28 @@ pub(super) fn load(path: &Path, export: &mut Export) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_buffer_uris_decode_utf8_once_and_preserve_plus() {
+        assert_eq!(
+            relative_buffer_uri("walk%20cycle.bin").unwrap(),
+            "walk cycle.bin"
+        );
+        assert_eq!(
+            relative_buffer_uri("a+%c3%a9/%2520.bin").unwrap(),
+            "a+é/%20.bin"
+        );
+        for uri in [
+            "%",
+            "%fa",
+            "%GG",
+            "%2froot.bin",
+            "C%3A%5Cfile.bin",
+            "https://example.org/a",
+        ] {
+            assert!(relative_buffer_uri(uri).is_err());
+        }
+    }
 
     #[test]
     fn step_linear_and_hermite_use_track_timestamps() {

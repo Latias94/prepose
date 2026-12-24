@@ -16,7 +16,7 @@ use prepose::{
 };
 use prepose_cook::{
     CookConfig, PrecisionOutcome, RawAdditiveBase, RawClip, RawJointTrack, RawKeyframeTrack,
-    RawRootMotion, RawScalarTrack, RawSkeleton, compute_additive_clip, cook,
+    RawRootMotion, RawScalarTrack, RawSkeleton, compute_additive_clip, compute_skeleton_hash, cook,
 };
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let sk = SkeletonView {
         parents: &skeleton.parents,
         rest_pose: rest_pose.as_ref(),
-        skeleton_hash: walk.header().skeleton_hash,
+        skeleton_hash: compute_skeleton_hash(&skeleton),
     };
     let walk_bind = ClipBinding::try_identity(&walk, &sk)?;
     let add_bind = ClipBinding::try_identity(&add, &sk)?;

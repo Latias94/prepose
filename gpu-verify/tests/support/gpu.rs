@@ -28,6 +28,14 @@ impl Gpu {
             "Adapter: {} ({:?}, {:?})",
             info.name, info.backend, info.device_type
         );
+        if std::env::var_os("PREPOSE_REQUIRE_GPU").is_some() {
+            assert_ne!(
+                info.device_type,
+                wgpu::DeviceType::Cpu,
+                "PREPOSE_REQUIRE_GPU rejected CPU software adapter: {}",
+                info.name
+            );
+        }
         #[cfg(target_os = "macos")]
         assert_eq!(info.backend, wgpu::Backend::Metal);
         let (device, queue) =

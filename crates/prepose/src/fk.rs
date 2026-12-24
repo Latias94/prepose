@@ -1,7 +1,7 @@
 //! Fast-path LOD forward kinematics, mapped skinning palettes, and dual-quaternion export.
 //!
 //! Use [`local_to_model`] or [`local_to_skinning_matrices`] for full-rig evaluation,
-//! [`CompiledLodMask`] + [`local_to_model_lod`] for far-LOD crowd fast lanes,
+//! `CompiledLodMask` + [`local_to_model_lod`] for far-LOD crowd fast lanes,
 //! [`local_to_skinning_matrices_mapped`] / [`local_to_skinning_affines_mapped`] for
 //! glTF/mesh-order joint palettes, and [`local_to_dual_quats`] for rigid DQS skinning.
 //!
@@ -52,10 +52,11 @@ use crate::error::FkError;
 use crate::types::{DualQuat, LocalPoseRef, ScaleInheritance, SkeletonView};
 
 /// Precompiled active-joint ancestor closure for fast far-LOD partial FK.
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[derive(Clone, Debug)]
 pub struct CompiledLodMask {
     /// Active DFS joint indices in topological parent-before-child order.
-    #[cfg(feature = "alloc")]
     pub active_joints: Box<[u16]>,
 }
 

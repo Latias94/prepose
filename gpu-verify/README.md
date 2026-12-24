@@ -2,7 +2,8 @@
 
 This standalone workspace compiles the runtime's `shaders.rs` directly. It uses
 `wgpu` and Naga 31 for verification only. Run from the repository root with a
-Rust toolchain supported by `wgpu` (1.87 or newer).
+Rust toolchain supported by the locked dependency graph (Rust 1.95 or newer;
+`wgpu` itself targets 1.87+).
 
 ```sh
 cargo fmt --manifest-path gpu-verify/Cargo.toml -- --check

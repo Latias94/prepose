@@ -172,6 +172,10 @@ fn measure_cook(trials: usize, mut build: impl FnMut() -> CookReport) -> (CookRe
     (report, samples[trials / 2] as f64 / 1e6)
 }
 
+fn needs_scale_storage(rest: &LocalPose, keys: &[Trs]) -> bool {
+    !rest.as_ref().all_scales_unit() || keys.iter().any(|k| k.unpack().scale != Vec3::ONE)
+}
+
 pub fn run(
     c: &Clip,
     dir: &Path,
@@ -241,7 +245,7 @@ pub fn run(
             )
             .unwrap()
         };
-        let scaled = c.keys.iter().any(|k| k.unpack().scale != Vec3::ONE);
+        let scaled = needs_scale_storage(&rest, &c.keys);
         let mut pose = LocalPose::identity(c.n, scaled);
         dump(dir, c, engine, |t, out| {
             sample(t, &mut pose);
@@ -302,4 +306,32 @@ pub fn run(
             "random_ns":random,"joint_ns":joint,"joint_index":target,"blend_ns":blend,"fk_ns":fk,"schedule":s.fingerprint}));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+#[test]
+fn unit_animation_blends_over_scaled_rest() {
+    let rest = LocalPose::from_transforms(&[Transform {
+        scale: Vec3::splat(2.),
+        ..Transform::IDENTITY
+    }]);
+    let scaled = needs_scale_storage(&rest, &[Transform::IDENTITY.into()]);
+    assert!(scaled);
+    let input = LocalPose::identity(1, scaled);
+    let mut out = LocalPose::identity(1, scaled);
+    let mut acc = PoseAccumulator::new(1, scaled);
+    PoseBlender::blend_layers(
+        &[BlendLayer {
+            pose: input.as_ref(),
+            weight: 1.,
+            joint_mask: None,
+            coverage_mask: None,
+        }],
+        rest.as_ref(),
+        &BlendModeConfig::default(),
+        &mut acc.as_mut(),
+        &mut out.as_mut(),
+    )
+    .unwrap();
+    assert_eq!(out.as_ref().scale(0), Vec3::ONE);
 }

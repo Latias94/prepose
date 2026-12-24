@@ -15,7 +15,7 @@ use prepose::{
 };
 use prepose_cook::{
     CookConfig, DatabaseConfig, RawClip, RawJointTrack, RawKeyframeTrack, RawSkeleton,
-    build_database,
+    build_database, compute_skeleton_hash,
 };
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let sk = SkeletonView {
         parents: &skeleton.parents,
         rest_pose: rest_pose.as_ref(),
-        skeleton_hash: hot0.header().skeleton_hash,
+        skeleton_hash: compute_skeleton_hash(&skeleton),
     };
     let binding = ClipBinding::try_identity(&hot0, &sk)?;
     let t = sample_time_from_seconds_f64(hot0.header(), 1.37)?;

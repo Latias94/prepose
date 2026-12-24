@@ -32,7 +32,7 @@ verim = { version = "0.1.0", path = "crates/verim", default-features = false }
 glam = { version = "0.34", default-features = false, features = ["nostd-libm"] }
 bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
 serde = { version = "1", default-features = false, features = ["derive"] }
-rayon = "1.11"
+rayon = "1.12"
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 criterion = { version = "0.8", default-features = false, features = ["plotters", "cargo_bench_support"] }
 proptest = "1.12"

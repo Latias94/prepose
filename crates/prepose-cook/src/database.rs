@@ -10,12 +10,12 @@
 //! ```
 //! use glam::{Quat, Vec3};
 //! use prepose::{
-//!     BulkChunkView, ClipBinding, ClipView, DatabaseView, LocalPose, NO_PARENT,
+//!     BulkChunkView, ClipBinding, ClipView, DatabaseView, DefaultPoseSource, LocalPose, NO_PARENT,
 //!     SampleTier, SkeletonView, Transform, sample_time_from_seconds_f64,
 //! };
 //! use prepose_cook::{
 //!     CookConfig, DatabaseConfig, RawClip, RawJointTrack, RawKeyframeTrack,
-//!     RawSkeleton, build_database,
+//!     RawSkeleton, build_database, compute_skeleton_hash,
 //! };
 //!
 //! let skeleton = RawSkeleton {
@@ -30,6 +30,7 @@
 //!     sample_rate_num: 30,
 //!     sample_rate_den: 1,
 //!     looping: true,
+//!     default_pose_source: DefaultPoseSource::SkeletonBindPose,
 //!     joints: vec![
 //!         RawJointTrack::default(),
 //!         RawJointTrack {
@@ -49,7 +50,7 @@
 //! let sk = SkeletonView {
 //!     parents: &skeleton.parents,
 //!     rest_pose: rest.as_ref(),
-//!     skeleton_hash: hot.header().skeleton_hash,
+//!     skeleton_hash: compute_skeleton_hash(&skeleton),
 //! };
 //! let binding = ClipBinding::try_identity(&hot, &sk)?;
 //! let t = sample_time_from_seconds_f64(hot.header(), 0.4)?;
@@ -119,6 +120,8 @@ pub struct DatabaseReport {
     pub database_header: Vec<u8>,
     /// Standalone playable pclips, indexed by clip ID.
     pub hot_clips: Vec<Vec<u8>>,
+    /// Preprocessing diagnostics for each clip in input order, including rebase origins.
+    pub diagnostics: Vec<Vec<CookDiagnostic>>,
     /// PBCK files in chunk ID order.
     pub chunks: Vec<BulkChunkBlob>,
     /// Resident bytes including the PDB0 directory and all hot clips.
@@ -251,9 +254,21 @@ fn hot_clip(src: &SourceClip, clip: ClipView<'_>, stride: u8) -> Result<Vec<u8>>
         w.truncate(last as usize);
         w.resize(w[2] as usize, 0);
     }
+    // Dense certification preserves each scale component's sign at keys.
+    // Even two positive determinants can interpolate through a reflection
+    // when two axes cross zero at different times between hot anchors.
+    if src.bones.iter().any(|bone| {
+        !bone.step[S]
+            && bone
+                .samples
+                .windows(2)
+                .any(|pair| pair[0].scale.signum() != pair[1].scale.signum())
+    }) {
+        w[4] |= format::optional_flags::HAS_NEGATIVE_SCALE;
+    }
     let mut bytes = to_bytes(&w);
     if src.config.emit_bnds && src.n != 0 && !src.bones.is_empty() {
-        metadata::fill_bounds(src, &mut bytes)?;
+        metadata::fill_combined_bounds(src, &mut bytes, Some(clip))?;
     }
     let hash = format::compute_content_hash(&bytes);
     set(&mut bytes, 15, hash);
@@ -261,6 +276,7 @@ fn hot_clip(src: &SourceClip, clip: ClipView<'_>, stride: u8) -> Result<Vec<u8>>
 }
 
 struct Cooked {
+    diagnostics: Vec<CookDiagnostic>,
     full: Vec<u8>,
     hot: Vec<u8>,
     ratio: f64,
@@ -280,17 +296,27 @@ fn prepare((sk, raw, cfg): &(&RawSkeleton, &RawClip, &CookConfig), stride: u8) -
     let src = preprocess::prepare(sk, raw, &cfg)?;
     let dense = verify::parse(&src, &full.bytes, true)?;
     let hot = hot_clip(&src, dense, stride)?;
-    let (measured, _, _) = verify::certify(&src, hot)?;
+    let measured = verify_hot(&src, hot)?;
     let mm = measured.max_bone_error_mm();
     if !mm.is_finite() {
         return Err(Verification);
     }
     Ok(Cooked {
+        diagnostics: full.diagnostics,
         full: full.bytes,
         hot: measured.bytes,
         ratio: full.max_normalized_error_ratio,
         mm,
     })
+}
+
+fn verify_hot(src: &SourceClip, hot: Vec<u8>) -> Result<CookReport> {
+    // Only transform precision may degrade when bulk pages are absent.
+    let (measured, _, scalar_failure) = verify::certify(src, hot)?;
+    if scalar_failure {
+        return Err(Verification);
+    }
+    Ok(measured)
 }
 
 // The packer emits formats, slots, prefixes and animated words contiguously.
@@ -581,6 +607,7 @@ pub fn build_database(
     let mut full_standalone_bytes = 0usize;
     let mut full_resident_max_ratio = 0_f64;
     let mut hot_fallback_max_mm = 0_f64;
+    let mut diagnostics = Vec::with_capacity(clips.len());
     let mut hot_clips = Vec::with_capacity(clips.len());
     for (id, c) in clips.into_iter().enumerate() {
         certify(db, id as u32, &c, entries[id].0, &mounted)?;
@@ -590,9 +617,11 @@ pub fn build_database(
         hot_total_bytes = hot_total_bytes.checked_add(c.hot.len()).ok_or(Overflow)?;
         full_resident_max_ratio = full_resident_max_ratio.max(c.ratio);
         hot_fallback_max_mm = hot_fallback_max_mm.max(c.mm);
+        diagnostics.push(c.diagnostics);
         hot_clips.push(c.hot);
     }
     Ok(DatabaseReport {
+        diagnostics,
         database_header,
         hot_clips,
         chunks,
@@ -1118,6 +1147,123 @@ mod tests {
             let hot = ClipView::parse(&report.hot_clips[4]).unwrap();
             assert_eq!(hot.segment_desc(1).unwrap().bits_per_frame, 0);
         }
+    }
+
+    #[test]
+    fn reports_rebase_origins_and_scale_warnings_in_clip_order() {
+        let (sk, mut first, mut cfg) = fixture(1, 1, false, false);
+        cfg.rebase_extreme_translations = true;
+        first.joints[0].translation = Some(Uniform(vec![Vec3::X * 200_000.]));
+        let mut second = first.clone();
+        second.joints[0] = RawJointTrack {
+            scale: Some(Uniform(vec![Vec3::ZERO])),
+            ..Default::default()
+        };
+        let report = build_database(
+            &[(&sk, &first, &cfg), (&sk, &second, &cfg)],
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.diagnostics,
+            [
+                vec![CookDiagnostic::ExtremeTranslation {
+                    joint: Some(0),
+                    distance_m: 200_000.,
+                    origin: [200_000., 0., 0.]
+                }],
+                vec![CookDiagnostic::ScaleFloored(0)],
+            ]
+        );
+    }
+
+    #[test]
+    fn hot_bounds_include_dense_half_frame_excursions() {
+        let (mut sk, mut raw, cfg) = fixture(2, 3, false, false);
+        sk.parents[1] = 0;
+        raw.joints[0] = RawJointTrack {
+            scale: Some(Uniform(vec![Vec3::ONE, Vec3::splat(4.), Vec3::ONE])),
+            ..Default::default()
+        };
+        raw.joints[1] = RawJointTrack {
+            translation: Some(Uniform(vec![Vec3::X * 4., Vec3::X, Vec3::X * 4.])),
+            ..Default::default()
+        };
+        let report = build_database(&[(&sk, &raw, &cfg)], &Default::default()).unwrap();
+        let hot = ClipView::parse(&report.hot_clips[0]).unwrap();
+        let db = DatabaseView::parse(&report.database_header).unwrap();
+        let pages: Vec<_> = report
+            .chunks
+            .iter()
+            .map(|c| Some(BulkChunkView::parse(&c.bytes).unwrap()))
+            .collect();
+        let bounds = hot.segment_bounds(0).unwrap();
+        let mut pose = LocalPose::identity(2, true);
+        let cases: [(&dyn prepose::ChunkProvider, f32); 2] = [(&pages.as_slice(), 6.25), (&(), 4.)];
+        for (provider, x) in cases {
+            db.sample_pose(
+                0,
+                hot,
+                SampleTime::new(0, 32768),
+                ClipBindingRef::Identity { joint_count: 2 },
+                None,
+                provider,
+                &mut pose.as_mut(),
+            )
+            .unwrap();
+            let tip = pose.as_ref().scale(0) * pose.as_ref().translation(1);
+            assert_eq!(tip.x, x);
+            assert!(math::vec3_length(tip - bounds.center) <= bounds.radius);
+        }
+    }
+
+    #[test]
+    fn hot_anchors_can_cross_scale_axes_at_different_times_without_bounds() {
+        let (sk, mut raw, mut cfg) = fixture(1, 3, false, false);
+        cfg.emit_bnds = false;
+        raw.joints[0] = RawJointTrack {
+            scale: Some(Uniform(vec![
+                Vec3::ONE,
+                Vec3::ONE,
+                Vec3::new(-3., -0.5, 1.),
+            ])),
+            ..Default::default()
+        };
+        let flag = format::optional_flags::HAS_NEGATIVE_SCALE;
+        let full = cook(&sk, &raw, &cfg).unwrap();
+        assert_eq!(
+            ClipView::parse(&full.bytes)
+                .unwrap()
+                .header()
+                .optional_flags
+                & flag,
+            0
+        );
+        let report = build_database(&[(&sk, &raw, &cfg)], &Default::default()).unwrap();
+        let hot = ClipView::parse(&report.hot_clips[0]).unwrap();
+        let s = hot
+            .sample_joint(SampleTime::new(1, 0), 0, None)
+            .unwrap()
+            .scale;
+        assert!(s.x * s.y * s.z < 0.);
+        assert_ne!(hot.header().optional_flags & flag, 0);
+    }
+
+    #[test]
+    fn hot_verification_rejects_scalar_drift_even_with_valid_checksum() {
+        let (sk, mut raw, cfg) = fixture(1, 3, false, false);
+        raw.scalars.push(RawScalarTrack {
+            values: Uniform(vec![1.]),
+            error_tolerance: None,
+            per_interval_step: None,
+        });
+        let mut report = build_database(&[(&sk, &raw, &cfg)], &Default::default()).unwrap();
+        raw.scalars[0].values = Uniform(vec![2.]);
+        let src = preprocess::prepare(&sk, &raw, &cfg).unwrap();
+        assert!(matches!(
+            verify_hot(&src, report.hot_clips.pop().unwrap()),
+            Err(Verification)
+        ));
     }
 
     #[test]

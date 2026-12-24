@@ -8,9 +8,9 @@
    - 16-byte-aligned little-endian `u32` word layout with arbitrary 1-byte-aligned `&[u8]` parsing.
    - Strict `ValidationLimits` (byte size, joint/scalar/frame/segment caps, CRC32C, subnormal & NaN rejection).
    - Optional Section `[7]` TLV metadata (`BNDS` per-segment object-space bounding spheres, `BFSL` BFS depth-bucketed GPU FK schedule, plus forward-compatible unknown tag skipping).
-2. **Stateless $O(1)$ Random-Access Decompression (`prepose`)**
-   - Exact rational `SampleTime` / `RootTime` clock conversions and sparse `resident_mask` lookup.
-   - Direct `AoSoA<8>` (`TrBlock8` + optional `ScaleBlock8`) linear-cursor pose decoding, compile-time monomorphized `PoseWriter` sinks, $O(1)$ `sample_joint`, and exact analytic / smoothed parent-frame velocities.
+2. **Stateless Random-Access Decompression (`prepose`)**
+   - Exact rational `SampleTime` / `RootTime` clock conversions and `O(1)` sparse `resident_mask` time seeking.
+   - Linear-cursor `O(joints)` `AoSoA<8>` (`TrBlock8` + optional `ScaleBlock8`) pose decoding, compile-time monomorphized `PoseWriter` sinks, `O(1)` single-joint `ClipView::sample_joint`, exact analytic parent-frame velocities (`sample_with_velocity`), and central finite-difference smoothed velocities (`sample_smoothed_velocity`).
    - Cycle-aware high-precision `f64` SE(3) Root Motion and self-contained Scalar / Morph / IK curves (`Linear`, `Step`, `Mixed`).
 3. **5-Backend Cross-ISA Bit-Exact Wide-SIMD Blending (`prepose`)**
    - `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` bit-identical `PoseBlender` (streaming & batch), `ClipBinding` partial/reordered track mapping + coverage masks, threshold rest-pose completion, local & mesh-space additive/subtractive layers, and `blend_root_motion`.

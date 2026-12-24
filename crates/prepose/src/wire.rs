@@ -751,11 +751,15 @@ impl<'a> ClipView<'a> {
 fn check_rotation(v: [f32; 4], full: bool) -> Result<(), ClipError> {
     if full {
         let q = Quat::from_array(v);
-        if math::quat_dot(q, q) <= 1e-12 {
-            return Err(InvalidNumericData("zero quaternion"));
+        let norm = math::quat_dot(q, q);
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err(InvalidNumericData("zero or non-finite quaternion"));
         }
-    } else if math::vec3_length_sq(Vec3::new(v[0], v[1], v[2])) > 1.0 + 1e-4 {
-        return Err(InvalidNumericData("dropped quaternion"));
+    } else {
+        let sq = math::vec3_length_sq(Vec3::new(v[0], v[1], v[2]));
+        if !sq.is_finite() || sq > 1.0 + 1e-4 {
+            return Err(InvalidNumericData("dropped quaternion"));
+        }
     }
     Ok(())
 }

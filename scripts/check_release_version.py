@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate release manifests, licenses, changelog entry, and optional vX.Y.Z tag."""
+"""Validate release manifests, licenses, changelog section, and optional vX.Y.Z tag."""
 
 from __future__ import annotations
 
@@ -16,38 +16,71 @@ LICENSES = ("LICENSE-MIT", "LICENSE-APACHE")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
 
-def workspace_versions(text: str) -> tuple[str, str]:
+def workspace_versions(text: str) -> tuple[str, dict[str, str]]:
     if sys.version_info >= (3, 11):
         import tomllib
 
         workspace = tomllib.loads(text)["workspace"]
-        return workspace["package"]["version"], workspace["dependencies"]["prepose"]["version"]
+        deps = workspace["dependencies"]
+        pins = {name: deps[name]["version"] for name in PUBLISH}
+        return workspace["package"]["version"], pins
 
     def assignment(section: str, key: str) -> str:
         header = re.search(rf"(?m)^\s*\[{re.escape(section)}\]\s*(?:#.*)?$", text)
         if header:
             body = re.split(r"(?m)^\s*\[", text[header.end():], maxsplit=1)[0]
-            match = re.search(rf"(?m)^\s*{key}\s*=\s*(.+)$", body)
+            match = re.search(rf"(?m)^\s*{re.escape(key)}\s*=\s*(.+)$", body)
             if match:
                 return match[1].split("#", 1)[0].strip()
         raise ValueError(f"Missing [{section}] {key}")
 
-    version = assignment("workspace.package", "version")
-    spec = assignment("workspace.dependencies", "prepose")
-    pin = re.search(r'''(?:\{|,)\s*version\s*=\s*["']([^"']+)["']''', spec)
-    if not pin:
-        raise ValueError("Expected an inline prepose version in [workspace.dependencies]")
-    return version.strip("\"'"), pin[1]
+    version = assignment("workspace.package", "version").strip("\"'")
+    pins: dict[str, str] = {}
+    for name in PUBLISH:
+        spec = assignment("workspace.dependencies", name)
+        pin = re.search(r'''(?:\{|,)\s*version\s*=\s*["']([^"']+)["']''', spec)
+        if not pin:
+            raise ValueError(f"Expected an inline {name} version in [workspace.dependencies]")
+        pins[name] = pin[1]
+    return version, pins
+
+
+def extract_changelog_section(changelog: str, version: str) -> str:
+    """Mirror release-crates.yml awk extraction: require unique non-empty level-2 section."""
+    target = f"[{version}]"
+    matches: list[list[str]] = []
+    current: list[str] | None = None
+    for line in changelog.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "##":
+            if current is not None:
+                matches.append(current)
+                current = None
+            if parts[1] == target:
+                current = []
+            continue
+        if current is not None:
+            current.append(line)
+    if current is not None:
+        matches.append(current)
+    if len(matches) != 1:
+        raise ValueError(
+            f"CHANGELOG.md must contain exactly one level-2 heading '## {target}', found {len(matches)}"
+        )
+    body = "\n".join(matches[0]).strip()
+    if not body:
+        raise ValueError(f"CHANGELOG.md section '## {target}' is empty")
+    return body
 
 
 def validate(text: str, changelog: str, packages: list[dict], tag: str | None) -> str:
-    version, pin = workspace_versions(text)
+    version, pins = workspace_versions(text)
     if not VERSION.fullmatch(version):
         raise ValueError(f"Expected workspace version X.Y.Z, got {version!r}")
-    if pin != version:
-        raise ValueError(f"Workspace prepose pin {pin!r} must match {version}")
-    if f"## [{version}]" not in changelog:
-        raise ValueError(f"CHANGELOG.md missing section header '## [{version}]'")
+    for name, pin in pins.items():
+        if pin != version:
+            raise ValueError(f"Workspace {name} pin {pin!r} must match {version}")
+    extract_changelog_section(changelog, version)
     if tag is not None and tag != f"v{version}":
         raise ValueError(f"Expected tag v{version}, got {tag!r}")
 
@@ -66,9 +99,17 @@ def validate(text: str, changelog: str, packages: list[dict], tag: str | None) -
         if not (package["metadata"] or {}).get("docs", {}).get("rs"):
             raise ValueError(f"{name} is missing [package.metadata.docs.rs]")
         for dep in package["dependencies"]:
+            dep_kind = dep.get("kind")
             if dep["name"] not in public:
+                # On an actual release tag, forbid local path overrides for external crates
+                # (such as the pre-release crates/verim mirror) so registry consumers match CI.
+                if tag is not None and dep_kind in (None, "normal", "build") and dep.get("path"):
+                    raise ValueError(
+                        f"{name} depends on external crate {dep['name']} via local path "
+                        f"{dep['path']!r}; switch to published crates.io dependency before tagging {tag}"
+                    )
                 continue
-            if dep.get("kind") in (None, "normal", "build") and dep["name"] not in PUBLISH[:index]:
+            if dep_kind in (None, "normal", "build") and dep["name"] not in PUBLISH[:index]:
                 raise ValueError(f"Publish order requires {dep['name']} before {name}: {PUBLISH}")
             if dep["req"] not in (f"^{version}", f"={version}"):
                 raise ValueError(f"{name} must depend on {dep['name']} {version}, got {dep['req']}")
@@ -93,6 +134,7 @@ def self_test() -> None:
 version = "1.2.3"
 [workspace.dependencies]
 prepose = { path = "crates/prepose", version = "1.2.3" }
+prepose-cook = { path = "crates/prepose-cook", version = "1.2.3" }
 '''
     cl = "# Changelog\n\n## [1.2.3] - 2026-12-24\n\n### Added\n- Release.\n"
     packages = [
@@ -125,9 +167,22 @@ prepose = { path = "crates/prepose", version = "1.2.3" }
     reject(tag="1.2.3")
     reject(tag="v1.2.4")
     reject(changelog="# Changelog\n\n## [Unreleased]\n")
+    reject(changelog="# Changelog\n\n### [1.2.3]\n- Wrong heading level.\n")
+    reject(changelog="# Changelog\n\n## [1.2.3]\n\n## [1.2.2]\n- Empty target section.\n")
+    reject(changelog="# Changelog\n\n## [1.2.3]\n- First.\n## [1.2.3]\n- Duplicate.\n")
+    reject(manifest=text.replace('prepose-cook = { path = "crates/prepose-cook", version = "1.2.3" }',
+                                 'prepose-cook = { path = "crates/prepose-cook", version = "1.2.2" }'))
     reject(manifest=text.replace("1.2.3", "1.2.4", 1), tag="v1.2.4")
     reject(version="1.2.4")
     reject(dependencies=[{"name": "prepose", "req": "*"}])
+    # External local path mirror allowed in dev check (tag=None), rejected on release tag!
+    local_verim = {"name": "verim", "req": "^0.1.0", "path": "/repo/crates/verim", "kind": None}
+    validate(text, cl, [{**packages[0], "dependencies": [local_verim]}, packages[1]], None)
+    try:
+        validate(text, cl, [{**packages[0], "dependencies": [local_verim]}, packages[1]], "v1.2.3")
+        raise AssertionError("Expected local external path dependency failure on tagged release")
+    except ValueError:
+        pass
     reject(publish=[])
     reject(publish=["internal"])
     for key in ("repository", "homepage", "documentation", "license", "metadata"):

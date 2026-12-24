@@ -114,6 +114,9 @@ impl PoseBlender {
             }
             meta.has_partial_pass = true;
         }
+        if !masked && !(acc.meta.global_weight + layer.weight).is_finite() {
+            return Err(BlendError::InvalidWeight);
+        }
         dispatch_simd(SimdLevel::resolve(mode), Accumulate { acc, layer });
         if !masked {
             acc.meta.global_weight += layer.weight;
@@ -140,7 +143,7 @@ impl PoseBlender {
             return Err(BlendError::MissingScaleStorage);
         }
         out.set_all_scales_unit(!scaled);
-        dispatch_simd(
+        let all_finite = dispatch_simd(
             SimdLevel::resolve(config.simd_mode),
             Finalize {
                 acc,
@@ -150,6 +153,9 @@ impl PoseBlender {
             },
         );
         out.restore_padding_lanes();
+        if !all_finite {
+            return Err(BlendError::InvalidWeight);
+        }
         Ok(())
     }
 
@@ -474,9 +480,9 @@ struct Finalize<'a, 'b, 'c> {
 }
 
 impl SimdDispatch for Finalize<'_, '_, '_> {
-    type Output = ();
+    type Output = bool;
     #[inline(always)]
-    fn call<S: Simd>(self, s: S) {
+    fn call<S: Simd>(self, s: S) -> bool {
         let Self {
             acc,
             rest,
@@ -490,6 +496,8 @@ impl SimdDispatch for Finalize<'_, '_, '_> {
         } else {
             s.splat_f32(acc.global_weight())
         };
+        let full_mask = (1_u32 << S::LANES) - 1;
+        let mut all_ok = s.cmp_eq(zero, zero);
         for b in 0..out.block_count() {
             let src = &acc.tr[b];
             let r = &rest.tr[b];
@@ -502,12 +510,14 @@ impl SimdDispatch for Finalize<'_, '_, '_> {
                 } else {
                     global
                 };
+                all_ok = s.mask_and(all_ok, math::simd_is_finite(s, w));
                 let empty = s.cmp_eq(w, zero);
                 let rest_w = s.max_zero(s.sub(threshold, w));
                 let denom = s.max(w, threshold);
-                let finish = |dst: &mut [f32; 8], sum, fallback| {
+                let mut finish = |dst: &mut [f32; 8], sum, fallback| {
                     let value = s.div(s.add(sum, s.mul(fallback, rest_w)), denom);
                     let result = s.select(empty, fallback, s.canonicalize_zero(value));
+                    all_ok = s.mask_and(all_ok, math::simd_is_finite(s, result));
                     s.store_f32s(result, &mut dst[sub..]);
                 };
                 finish(&mut dst.tx, load(&src.tx), load(&r.tx));
@@ -537,6 +547,7 @@ impl SimdDispatch for Finalize<'_, '_, '_> {
                 sub += S::LANES;
             }
         }
+        s.bitmask(all_ok) == full_mask
     }
 }
 
@@ -1333,5 +1344,80 @@ mod tests {
             blend_root_motion(&layers[2..], policy),
             RootMotionDelta::IDENTITY
         );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn blend_layers_rejects_overflowing_finite_weights_without_nan() {
+        use crate::{LocalPose, PoseAccumulator};
+        let rest = LocalPose::from_transforms(&[Transform::IDENTITY]);
+        let mut layer_pose =
+            LocalPose::from_transforms(&[Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE)]);
+        let cfg = BlendModeConfig::default();
+        let mut acc = PoseAccumulator::new(1, false);
+        let mut out = LocalPose::identity(1, false);
+
+        // Global weight overflow: f32::MAX + f32::MAX -> Err(InvalidWeight), never Ok(NaN).
+        let err = PoseBlender::blend_layers(
+            &[
+                BlendLayer {
+                    pose: layer_pose.as_ref(),
+                    weight: f32::MAX,
+                    joint_mask: None,
+                    coverage_mask: None,
+                },
+                BlendLayer {
+                    pose: layer_pose.as_ref(),
+                    weight: f32::MAX,
+                    joint_mask: None,
+                    coverage_mask: None,
+                },
+            ],
+            rest.as_ref(),
+            &cfg,
+            &mut acc.as_mut(),
+            &mut out.as_mut(),
+        );
+        assert_eq!(err, Err(BlendError::InvalidWeight));
+
+        // Per-joint masked weight overflow: 1.0 * f32::MAX + 1.0 * f32::MAX -> Err(InvalidWeight).
+        let mask = [1.0_f32];
+        let err_masked = PoseBlender::blend_layers(
+            &[
+                BlendLayer {
+                    pose: layer_pose.as_ref(),
+                    weight: f32::MAX,
+                    joint_mask: Some(&mask),
+                    coverage_mask: None,
+                },
+                BlendLayer {
+                    pose: layer_pose.as_ref(),
+                    weight: f32::MAX,
+                    joint_mask: Some(&mask),
+                    coverage_mask: None,
+                },
+            ],
+            rest.as_ref(),
+            &cfg,
+            &mut acc.as_mut(),
+            &mut out.as_mut(),
+        );
+        assert_eq!(err_masked, Err(BlendError::InvalidWeight));
+
+        // Single-layer translation * weight overflow -> Err(InvalidWeight).
+        layer_pose.as_mut().set_translation(0, Vec3::X * 1e20);
+        let err_mul = PoseBlender::blend_layers(
+            &[BlendLayer {
+                pose: layer_pose.as_ref(),
+                weight: 1e20,
+                joint_mask: None,
+                coverage_mask: None,
+            }],
+            rest.as_ref(),
+            &cfg,
+            &mut acc.as_mut(),
+            &mut out.as_mut(),
+        );
+        assert_eq!(err_mul, Err(BlendError::InvalidWeight));
     }
 }
