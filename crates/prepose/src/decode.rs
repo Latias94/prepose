@@ -135,6 +135,11 @@ impl<'a> BitCursor<'a> {
         if w > 19 {
             return self.read_wide(w, mask);
         }
+        self.read_narrow(w, mask)
+    }
+
+    #[inline(always)]
+    fn read_narrow(&mut self, w: u32, mask: u32) -> [u32; 3] {
         let bits = self.take(3 * w);
         [
             bits as u32 & mask,
@@ -444,12 +449,16 @@ impl Pair {
     #[inline]
     fn rotation<const VELOCITY: bool>(&self, interval: Interval) -> (Quat, Vec3) {
         let a = Self::reconstruct(self.formats[0], self.values[0]);
-        if !self.interpolate {
+        // Exact keys retain the reconstructed bits. Velocity still needs the
+        // right endpoint to evaluate the derivative at the start of the span.
+        if !self.interpolate || (!VELOCITY && interval.alpha == 0.0) {
             return (a, Vec3::ZERO);
         }
         let b = Self::reconstruct(self.formats[1], self.values[1]);
         if VELOCITY {
-            math::quat_nlerp_with_angular_velocity(a, b, interval.alpha, interval.dt)
+            let (q, omega) =
+                math::quat_nlerp_with_angular_velocity(a, b, interval.alpha, interval.dt);
+            (if interval.alpha == 0.0 { a } else { q }, omega)
         } else {
             (math::quat_nlerp(a, b, interval.alpha), Vec3::ZERO)
         }
@@ -467,10 +476,13 @@ impl Pair {
 
 // Validated formats: 0 and 1..=23 encode the literal component width.
 fn track_bits(format: u8, k: usize) -> u32 {
-    match format & 31 {
-        WIDTH_QUAT_F32 => 128,
-        WIDTH_RAW => 32 * k as u32,
-        w => u32::from(w) * k as u32,
+    let width = format & 31;
+    if k == 3 {
+        u32::from(BITS_PER_FMT_3[width as usize])
+    } else if width == WIDTH_RAW {
+        32
+    } else {
+        u32::from(width)
     }
 }
 
@@ -518,14 +530,19 @@ fn gather_u32<S: Simd>(s: S, mut f: impl FnMut(usize) -> u32) -> S::U32s {
 }
 #[inline(always)]
 fn gather<S: Simd>(s: S, mut f: impl FnMut(usize) -> f32) -> S::F32s {
-    s.bits_to_f32(gather_u32(s, |i| f(i).to_bits()))
+    let mut lanes = [0.0; 8];
+    for (i, v) in lanes[..S::LANES].iter_mut().enumerate() {
+        *v = f(i);
+    }
+    s.load_f32s(&lanes)
 }
 
 #[inline(always)]
-fn store_rotations<S: Simd>(s: S, tr: &mut [TrBlock8], joints: &[usize; 8], q: math::WideQuat<S>) {
+fn store_rotations<S: Simd>(s: S, tr: &mut [TrBlock8], joints: &[usize], q: math::WideQuat<S>) {
     let j = joints[0];
     let lane = j & 7;
-    if lane + S::LANES <= 8 && joints[S::LANES - 1] == j + S::LANES - 1 {
+    if joints.len() == S::LANES && lane + S::LANES <= 8 && joints[S::LANES - 1] == j + S::LANES - 1
+    {
         let b = &mut tr[j >> 3];
         s.store_f32s(q[0], &mut b.rx[lane..]);
         s.store_f32s(q[1], &mut b.ry[lane..]);
@@ -537,8 +554,8 @@ fn store_rotations<S: Simd>(s: S, tr: &mut [TrBlock8], joints: &[usize; 8], q: m
             s.store_f32s(v, &mut lanes);
             lanes
         });
-        for i in 0..S::LANES {
-            set_rotation(tr, joints[i], Quat::from_xyzw(x[i], y[i], z[i], w[i]));
+        for (i, &joint) in joints.iter().enumerate() {
+            set_rotation(tr, joint, Quat::from_xyzw(x[i], y[i], z[i], w[i]));
         }
     }
 }
@@ -552,9 +569,10 @@ fn set_rotation(tr: &mut [TrBlock8], joint: usize, q: Quat) {
     b.rw[l] = q.w;
 }
 
-// A full batch only consumes the stream after checking all widths and STEP flags.
+// A batch only consumes the stream after checking all widths and STEP flags.
 // A rejected batch leaves both cursors ready for the scalar path at the same rank.
 struct Batch<S: Simd> {
+    count: usize,
     joints: [usize; 8],
     components: [[S::F32s; 2]; 3],
     axes: S::U32s,
@@ -570,22 +588,23 @@ impl Stream<'_> {
         steps: u32,
         animated: &mut u64,
     ) -> Option<Batch<S>> {
-        if !interval.same || (animated.count_ones() as usize) < S::LANES {
+        let count = (animated.count_ones() as usize).min(S::LANES);
+        if !interval.same || count < 2 {
             return None;
         }
         let rank = self.animated;
         let seg = self.segments[0];
-        let formats = &seg.formats[rank..][..S::LANES];
-        if !formats
-            .iter()
-            .all(|f| (1..=WIDTH_MAX_QUANT).contains(&(f & 31)))
-        {
+        let formats = &seg.formats[rank..][..count];
+        // A zero axis tag omits W. The entire format byte then equals the
+        // width, and three codes through 19 bits fit one unaligned window.
+        let xyz = ROTATION && count == S::LANES && formats.iter().all(|f| (1..=19).contains(f));
+        if !xyz && formats.iter().any(|f| f & 31 > WIDTH_MAX_QUANT) {
             return None;
         }
         let mut remaining = *animated;
         let mut joints = [0; 8];
         let mut step_mask = 0;
-        for dst in &mut joints[..S::LANES] {
+        for dst in &mut joints[..count] {
             *dst = pop_joint(&mut remaining);
             step_mask |= 1 << *dst;
         }
@@ -594,42 +613,97 @@ impl Stream<'_> {
             return None;
         }
         *animated = remaining;
-        self.animated += S::LANES;
+        let advance_right = interval.dt != 0.0;
+        Some(if xyz {
+            self.unpack_batch::<S, ROTATION, true>(s, joints, S::LANES, held, advance_right)
+        } else {
+            self.unpack_batch::<S, ROTATION, false>(s, joints, count, held, advance_right)
+        })
+    }
+
+    // XYZ specializes full, narrow, W-dropped batches. In the general path,
+    // replicate lane zero for the tail without consuming extra bits or slots.
+    #[inline(always)]
+    fn unpack_batch<S: Simd, const ROTATION: bool, const XYZ: bool>(
+        &mut self,
+        s: S,
+        joints: [usize; 8],
+        count: usize,
+        held: bool,
+        advance_right: bool,
+    ) -> Batch<S> {
+        let rank = self.animated;
+        self.animated += count;
+        let seg = self.segments[0];
+        let formats = &seg.formats[rank..][..count];
         let k = if ROTATION { 3 } else { self.k };
         let stride = k + usize::from(ROTATION);
-        let ranges = &self.ranges[8 * stride * rank..][..8 * stride * S::LANES];
+        let ranges = &self.ranges[8 * stride * rank..][..8 * stride * count];
         let slots = if seg.slots.is_empty() {
             &[][..]
         } else {
-            &seg.slots[2 * k * rank..][..2 * k * S::LANES]
+            &seg.slots[2 * k * rank..][..2 * k * count]
         };
-        let axes = gather_u32(s, |i| u32::from(formats[i] >> 5));
-        let inv = gather(s, |i| INV_MAX_TABLE[(formats[i] & 31) as usize]);
+        let lane = |i| if XYZ || i < count { i } else { 0 };
+        let axes = if XYZ {
+            s.splat_u32(0)
+        } else {
+            gather_u32(s, |i| u32::from(formats[lane(i)] >> 5))
+        };
         let mut codes = [[[0; 3]; 8]; 2];
         for (i, &format) in formats.iter().enumerate() {
             let w = u32::from(format & 31);
-            codes[0][i] = self.cursors[0].codes(w, k);
-            if !held {
-                codes[1][i] = self.cursors[1].codes(w, k);
-            } else if interval.dt != 0.0 {
-                self.cursors[1].bit += k as u32 * w;
+            if !XYZ && w == 0 {
+                // No cursor movement. UNORM16 codes use the identity segment range.
+                for (j, code) in codes[0][i][..k].iter_mut().enumerate() {
+                    let p = 2 * (k * i + j);
+                    *code = u32::from(u16::from_le_bytes([slots[p], slots[p + 1]]));
+                }
+                codes[1][i] = codes[0][i];
+            } else {
+                let read = |cursor: &mut BitCursor<'_>| {
+                    if XYZ {
+                        cursor.read_narrow(w, (1 << w) - 1)
+                    } else {
+                        cursor.codes(w, k)
+                    }
+                };
+                codes[0][i] = read(&mut self.cursors[0]);
+                if !held {
+                    codes[1][i] = read(&mut self.cursors[1]);
+                } else if advance_right {
+                    self.cursors[1].bit += k as u32 * w;
+                }
             }
         }
+        let inv = gather(s, |i| {
+            let w = formats[lane(i)] & 31;
+            if !XYZ && w == 0 {
+                INV_65535
+            } else {
+                INV_MAX_TABLE[w as usize]
+            }
+        });
         let components = core::array::from_fn(|j| {
             let j = if k == 1 { 0 } else { j };
             let index = |i: usize| {
-                // Wire codes 1, 2, 3 omit X, Y, Z respectively. Code 0 omits W.
-                let drop = usize::from(formats[i] >> 5);
-                let skip = ROTATION && drop != 0 && drop <= j + 1;
+                let i = lane(i);
+                // Tags 1, 2 and 3 omit X, Y and Z respectively.
+                let drop = formats[i] >> 5;
+                let skip = ROTATION && !XYZ && drop != 0 && usize::from(drop) <= j + 1;
                 2 * stride * i + j + usize::from(skip)
             };
             let min = gather(s, |i| float(ranges, index(i)));
             let ext = gather(s, |i| float(ranges, index(i) + stride));
-            let segment = |offset| {
-                s.mul(
-                    s.i32_to_f32(gather_u32(s, |i| u32::from(slots[2 * k * i + offset]))),
-                    s.splat_f32(INV_255),
-                )
+            let segment = |offset: usize| {
+                gather(s, |i| {
+                    let i = lane(i);
+                    if !XYZ && formats[i] & 31 == WIDTH_SEG_CONST {
+                        if offset < k { 0.0 } else { 1.0 }
+                    } else {
+                        INV_255_LUT[slots[2 * k * i + offset] as usize]
+                    }
+                })
             };
             let (m, e) = if slots.is_empty() {
                 (s.splat_f32(0.0), s.splat_f32(1.0))
@@ -637,22 +711,22 @@ impl Stream<'_> {
                 (segment(j), segment(j + k))
             };
             core::array::from_fn(|endpoint: usize| {
-                let u = gather_u32(s, |i| codes[endpoint][i][j]);
+                let u = gather_u32(s, |i| codes[endpoint][lane(i)][j]);
                 let mut v = s.mul(s.i32_to_f32(u), inv);
                 if !slots.is_empty() {
-                    // Unsigned codes, min and extent imply v >= +0.0 Only the upper
-                    // endpoint can overflow the normalized interval by rounding.
+                    // Only the upper endpoint can exceed the interval by rounding.
                     v = s.min(s.add(s.mul(v, e), m), s.splat_f32(1.0));
                 }
                 s.add(s.mul(v, ext), min)
             })
         });
-        Some(Batch {
+        Batch {
+            count,
             joints,
             components,
             axes,
             held,
-        })
+        }
     }
 
     #[inline(always)]
@@ -668,21 +742,28 @@ impl Stream<'_> {
         let mut constants = codes & EVEN;
         let mut animated = (codes >> 1) & EVEN;
         let mut joints = [0; 8];
-        while constants.count_ones() as usize >= S::LANES {
+        while constants.count_ones() >= 2 {
+            let count = (constants.count_ones() as usize).min(S::LANES);
             let rank = self.constant;
-            self.constant += S::LANES;
-            for dst in &mut joints[..S::LANES] {
+            self.constant += count;
+            for dst in &mut joints[..count] {
                 *dst = pop_joint(&mut constants);
             }
+            let lane = |i| if i < count { i } else { 0 };
             let axes = gather_u32(s, |i| {
-                let j = rank + i;
+                let j = rank + lane(i);
                 (u32::from(self.tags[j / 4]) >> (2 * (j % 4))) & 3
             });
-            let values = &self.constants[12 * rank..][..12 * S::LANES];
-            let kept = core::array::from_fn(|k| gather(s, |i| float(values, 3 * i + k)));
-            store_rotations(s, tr, &joints, math::simd_reconstruct(s, kept, axes));
+            let values = &self.constants[12 * rank..][..12 * count];
+            let kept = core::array::from_fn(|k| gather(s, |i| float(values, 3 * lane(i) + k)));
+            store_rotations(
+                s,
+                tr,
+                &joints[..count],
+                math::simd_reconstruct(s, kept, axes),
+            );
         }
-        while constants != 0 {
+        if constants != 0 {
             let j = pop_joint(&mut constants);
             let i = self.constant;
             self.constant += 1;
@@ -696,6 +777,7 @@ impl Stream<'_> {
         let steps = word(self.steps, group);
         while animated != 0 {
             if let Some(Batch {
+                count,
                 joints,
                 components,
                 axes,
@@ -703,7 +785,7 @@ impl Stream<'_> {
             }) = self.batch::<S, true>(s, interval, steps, &mut animated)
             {
                 let a = math::simd_reconstruct(s, components.map(|c| c[0]), axes);
-                let q = if held {
+                let q = if held || (!VELOCITY && interval.alpha == 0.0) {
                     a
                 } else {
                     let b = math::simd_reconstruct(s, components.map(|c| c[1]), axes);
@@ -717,13 +799,13 @@ impl Stream<'_> {
                         &mut omega,
                     );
                     if VELOCITY {
-                        for i in 0..S::LANES {
+                        for i in 0..count {
                             vel[joints[i]].angular = omega[i];
                         }
                     }
-                    q
+                    if interval.alpha == 0.0 { a } else { q }
                 };
-                store_rotations(s, tr, &joints, q);
+                store_rotations(s, tr, &joints[..count], q);
                 continue;
             }
             let j = pop_joint(&mut animated);
@@ -756,15 +838,18 @@ impl<'a> Decoder<'a> {
             interval,
         }
     }
+    // Keep the SIMD kernels out of generic writer loops.
+    #[inline(never)]
     fn decode<const VELOCITY: bool>(
         &mut self,
+        level: SimdLevel,
         group: usize,
         tr: &mut [TrBlock8],
         scale: &mut [Vec3; GROUP],
         vel: &mut [JointVelocity; GROUP],
     ) {
         dispatch_simd(
-            SimdLevel::resolve(SimdMode::Auto),
+            level,
             DecodeGroup::<VELOCITY> {
                 decoder: self,
                 group,
@@ -843,6 +928,7 @@ impl Stream<'_> {
         let mut animated = (codes >> 1) & EVEN;
         while animated != 0 {
             if let Some(Batch {
+                count,
                 joints,
                 components,
                 held,
@@ -862,7 +948,7 @@ impl Stream<'_> {
                     };
                     [lanes(v), lanes(a), lanes(b)]
                 });
-                for (i, &j) in joints[..S::LANES].iter().enumerate() {
+                for (i, &j) in joints[..count].iter().enumerate() {
                     let get =
                         |k: usize| Vec3::new(values[0][k][i], values[1][k][i], values[2][k][i]);
                     store(j, get(0), (!held).then(|| [get(1), get(2)]));
@@ -882,7 +968,29 @@ impl Stream<'_> {
 }
 
 impl ClipView<'_> {
+    #[inline]
     fn interval(&self, time: SampleTime) -> Result<Interval, SampleError> {
+        let h = &self.header;
+        let local = time.frame & (h.segment_capacity() - 1);
+        // In a dense segment physical rank equals the logical frame. Leave
+        // seams, clamping, wrapping and sparse masks to the general resolver.
+        if !h.has_stripped_frames()
+            && time.frame < h.logical_frames.saturating_sub(1)
+            && local + 1 < h.segment_capacity()
+        {
+            let d = self.read_desc(self.sections[3].offset_words, time.frame >> h.segment_shift);
+            return Ok(Interval {
+                left: Frame::new(d, local),
+                right: Frame::new(d, local + 1),
+                same: true,
+                alpha: f32::from(time.fraction) * INV_65536,
+                dt: (1.0 / h.sample_rate_f64()) as f32,
+            });
+        }
+        self.resolve_interval(time)
+    }
+
+    fn resolve_interval(&self, time: SampleTime) -> Result<Interval, SampleError> {
         let segment = |s| self.read_desc(self.sections[3].offset_words, s);
         // Resolve only needs the resident mask. Reuse its descriptor for the
         // left endpoint instead of decoding the directory entry twice.
@@ -919,6 +1027,62 @@ impl ClipView<'_> {
     }
     // Random access starts at the nearest eight-track bit prefix. Only animated
     // channels need a layout, and only segment seams need a second prefix walk.
+    #[inline(always)]
+    fn locate_track(
+        &self,
+        frame: Frame,
+        rank: usize,
+        first: usize,
+        prefix: usize,
+        k: usize,
+    ) -> (Encoding<'_>, u32) {
+        let mut bit = self.word(frame.desc.prefix_words_offset as usize + prefix + rank / 8);
+        let start = frame.desc.format_words_offset as usize * 4 + first;
+        for &format in &self.bytes[start + (rank & !7)..start + rank] {
+            bit += track_bits(format, k);
+        }
+        let r = frame.desc.range_words_offset as usize * 4 + 6 * first + 2 * k * rank;
+        let slot = if frame.desc.range_words_offset == 0 {
+            &[][..]
+        } else {
+            &self.bytes[r..r + 2 * k]
+        };
+        (
+            Encoding {
+                format: self.bytes[start + rank],
+                slot,
+            },
+            bit,
+        )
+    }
+
+    // The usual random-access query needs only the rotation. Keep the two
+    // endpoints together so they share the prefix, slot and physical range.
+    #[inline(always)]
+    fn joint_rotation(&self, interval: Interval, info: TrackInfo) -> Quat {
+        if interval.same && !info.step && interval.alpha != 0.0 {
+            let (enc, bit) = self.locate_track(interval.left, info.rank, 0, 0, 3);
+            if enc.width() <= WIDTH_MAX_QUANT {
+                let offset = self.sections[2].offset_words as usize * 4 + info.rank * 32;
+                let mut cursors = [
+                    BitCursor::new(self, interval.left, bit),
+                    BitCursor::new(self, interval.right, bit),
+                ];
+                let kept = enc.values(&mut cursors, &self.bytes[offset..offset + 32], 3, true);
+                let reconstruct =
+                    |[x, y, z, _]: [f32; 4]| math::quat_reconstruct_dropped([x, y, z], enc.axis());
+                return math::quat_nlerp(
+                    reconstruct(kept[0]),
+                    reconstruct(kept[1]),
+                    interval.alpha,
+                );
+            }
+        }
+        self.joint_pair(interval, 0, info)
+            .rotation::<false>(interval)
+            .0
+    }
+
     #[inline]
     fn joint_pair(&self, interval: Interval, channel: usize, info: TrackInfo) -> Pair {
         let (first, prefix, base) = layout(self, channel);
@@ -928,26 +1092,7 @@ impl ClipView<'_> {
             3
         };
         let rank = info.rank;
-        let locate = |frame: Frame| {
-            let mut bit = self.word(frame.desc.prefix_words_offset as usize + prefix + rank / 8);
-            let start = frame.desc.format_words_offset as usize * 4 + first;
-            for &format in &self.bytes[start + (rank & !7)..start + rank] {
-                bit += track_bits(format, k);
-            }
-            let r = frame.desc.range_words_offset as usize * 4 + 6 * first + 2 * k * rank;
-            let slot = if frame.desc.range_words_offset == 0 {
-                &[][..]
-            } else {
-                &self.bytes[r..r + 2 * k]
-            };
-            (
-                Encoding {
-                    format: self.bytes[start + rank],
-                    slot,
-                },
-                bit,
-            )
-        };
+        let locate = |frame| self.locate_track(frame, rank, first, prefix, k);
         let (a, i) = locate(interval.left);
         let (b, j) = if interval.same || info.step {
             (a, i)
@@ -1008,6 +1153,12 @@ impl ClipView<'_> {
         } else {
             Transform::IDENTITY
         };
+        if r.class == Animated && t.class == Default && s.class == Default {
+            return Ok(Transform {
+                rotation: self.joint_rotation(interval()?, r),
+                ..defaults
+            });
+        }
         let tags = self.sections[1].offset_words as usize;
         let rotations = tags + (h.const_rot_count as usize).div_ceil(16);
         let translations = rotations + 3 * h.const_rot_count as usize;
@@ -1152,6 +1303,7 @@ impl ClipView<'_> {
         let rest = self.defaults(rest)?;
         let n = self.header.joint_count as usize;
         let mut decoder = Decoder::new(self, interval);
+        let level = SimdLevel::resolve(SimdMode::Auto);
         let mut tr = [TrBlock8::IDENTITY; GROUP / 8];
         for group in 0..n.div_ceil(GROUP) {
             let start = group * GROUP;
@@ -1183,13 +1335,23 @@ impl ClipView<'_> {
             } else {
                 tr.fill(TrBlock8::IDENTITY);
             }
-            decoder.decode::<VELOCITY>(group, &mut tr, &mut scale, &mut vel);
+            decoder.decode::<VELOCITY>(level, group, &mut tr, &mut scale, &mut vel);
             let pose = LocalPoseRef {
                 joint_count: len,
                 tr: &tr,
                 scale: None,
                 all_scales_unit: true,
             };
+            if map.is_none()
+                && !VELOCITY
+                && decoder.scales.is_none()
+                && rest.is_none_or(|r| r.all_scales_unit())
+            {
+                for i in 0..len {
+                    emit(start + i, pose.transform(i), JointVelocity::ZERO)?;
+                }
+                continue;
+            }
             for i in 0..len {
                 if VELOCITY {
                     check_velocity(vel[i])?;
@@ -1245,6 +1407,7 @@ impl ClipView<'_> {
                 out.tr.fill(TrBlock8::IDENTITY);
             }
             let mut decoder = Decoder::new(self, interval);
+            let level = SimdLevel::resolve(SimdMode::Auto);
             let scaled = rest.filter(|r| !r.all_scales_unit());
             let scales = scaled.is_some() || decoder.scales.is_some();
             for group in 0..expected.div_ceil(GROUP) {
@@ -1257,7 +1420,13 @@ impl ClipView<'_> {
                         *v = r.scale(start + i);
                     }
                 }
-                decoder.decode::<VELOCITY>(group, &mut out.tr[start / 8..], &mut scale, &mut vel);
+                decoder.decode::<VELOCITY>(
+                    level,
+                    group,
+                    &mut out.tr[start / 8..],
+                    &mut scale,
+                    &mut vel,
+                );
                 if scales || VELOCITY {
                     for i in 0..len {
                         if VELOCITY {
@@ -1414,6 +1583,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lookup_tables_match_wire_arithmetic() {
+        for (i, v) in INV_255_LUT.iter().enumerate() {
+            assert_eq!(v.to_bits(), (i as f32 * INV_255).to_bits());
+        }
+        for format in 0..=127 {
+            for (rotation, k) in [(true, 3), (false, 3), (false, 1)] {
+                if let Some(expected) = format_byte_bits(format, rotation, k, true) {
+                    assert_eq!(track_bits(format, k as usize), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn triples_match_word_reader_at_every_offset_and_width() {
         let data: [u8; 33] = core::array::from_fn(|i| (i * 173 + 91) as u8);
         for bit in 0..32 {
@@ -1430,6 +1613,162 @@ mod tests {
         }
     }
 
+    const MIXED_JOINTS: usize = 13;
+
+    // Two raw escapes followed by eleven tracks: a mixed batch of UNORM16
+    // constants and 8-bit codes, a full XYZ batch, and a three-lane tail.
+    fn mixed_width_clip() -> impl AsRef<[u8]> {
+        const N: usize = MIXED_JOINTS;
+        const RANGES: usize = FRONT_MATTER_WORDS + 9;
+        const DIR: usize = RANGES + 8 * N;
+        const POOL: usize = DIR + 2 * SEGMENT_DESC_WORDS;
+        const WORDS: usize = (POOL + 52).next_multiple_of(4);
+        let mut words = [0u32; WORDS];
+        words[..11].copy_from_slice(&[
+            MAGIC,
+            1 << 16,
+            WORDS as u32,
+            required_features::HAS_STRIPPED_FRAMES,
+            0,
+            N as u32,
+            32,
+            30,
+            1,
+            2,
+            4,
+        ]);
+        words[13] = N as u32;
+        words[16..26].copy_from_slice(&[
+            FRONT_MATTER_WORDS as u32,
+            9,
+            0,
+            0,
+            RANGES as u32,
+            8 * N as u32,
+            DIR as u32,
+            16,
+            POOL as u32,
+            52,
+        ]);
+        words[FRONT_MATTER_WORDS] = 0x02aa_aaaa;
+        for (i, range) in words[RANGES..DIR].chunks_exact_mut(8).enumerate() {
+            range[4..].fill(0.5f32.to_bits());
+            if i == 2 || i == 3 {
+                // Negative and exactly zero residuals beside ordinary lanes.
+                range[0] = 1.0f32.to_bits();
+                range[4..].fill(0);
+                if i == 2 {
+                    range[1] = 0.25f32.to_bits();
+                }
+            }
+        }
+        // Both sparse segments reuse the same two resident frames. The first
+        // seven words are raw floats, followed by eight packed XYZ triples.
+        let p = POOL as u32;
+        for d in words[DIR..POOL].chunks_exact_mut(8) {
+            d.copy_from_slice(&[16, 0x8001, 416, p, p + 4, p + 24, p + 26, 832]);
+        }
+        words[POOL + 25] = 320;
+        for (i, frame) in words[POOL + 26..POOL + 52].chunks_exact_mut(13).enumerate() {
+            frame[..7].copy_from_slice(&[0.0f32, 0.0, 0.0, 1.0, -0.0, 0.2, 0.3].map(f32::to_bits));
+            frame[7..].fill(if i == 0 { 0x0102_0304 } else { 0xffaa_bbcc });
+        }
+        let mut data = [0u8; WORDS * 4];
+        for (dst, w) in data.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+        for i in 0..N {
+            let format = match i {
+                0 => WIDTH_QUAT_F32,
+                1 => WIDTH_RAW,
+                3 | 5 | 12 => WIDTH_SEG_CONST,
+                _ => 8,
+            };
+            data[4 * POOL + i] = format | if i == 4 || i == 11 { 2 << 5 } else { 0 };
+            let slot = 4 * (POOL + 4) + 6 * i;
+            if format == WIDTH_SEG_CONST {
+                data[slot..slot + 6].copy_from_slice(&[1, 2, 3, 4, 255, 255]);
+            } else if format == 8 {
+                data[slot..slot + 6].copy_from_slice(&[0, 1, 2, 255, 254, 253]);
+            }
+        }
+        let hash = compute_content_hash(&data);
+        data[60..64].copy_from_slice(&hash.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn mixed_width_sinks_match_scalar4() {
+        const N: usize = MIXED_JOINTS;
+        let data = mixed_width_clip();
+        let clip = ClipView::parse(data.as_ref()).unwrap();
+        let binding = ClipBindingRef::Identity { joint_count: N };
+        let bits = |t: Transform| {
+            (
+                t.translation.to_array().map(f32::to_bits),
+                t.rotation.to_array().map(f32::to_bits),
+                t.scale.to_array().map(f32::to_bits),
+            )
+        };
+        for (frame, fraction) in [
+            (0, 0),
+            (7, 12345),
+            (15, 0),
+            (15, 12345),
+            (21, 12345),
+            (31, 0),
+        ] {
+            let time = SampleTime::new(frame, fraction);
+            let mut tr = [TrBlock8::IDENTITY; 2];
+            let mut reference = [JointVelocity::ZERO; GROUP];
+            Decoder::new(&clip, clip.interval(time).unwrap()).decode::<true>(
+                SimdLevel::Scalar4,
+                0,
+                &mut tr,
+                &mut [Vec3::ONE; GROUP],
+                &mut reference,
+            );
+            let scalar = LocalPoseRef::try_new(N, &tr, None, true).unwrap();
+            let mut out = [[TrBlock8::ZERO; 2]; 3];
+            let [pose, writer, velocity] = &mut out;
+            let mut velocities = [JointVelocity::ZERO; N];
+            clip.sample_pose(
+                time,
+                binding,
+                None,
+                &mut LocalPoseMut::try_new(N, pose, None).unwrap(),
+            )
+            .unwrap();
+            clip.sample_pose_writer(
+                time,
+                binding,
+                None,
+                &mut LocalPoseMut::try_new(N, writer, None).unwrap(),
+            )
+            .unwrap();
+            clip.sample_with_velocity(
+                time,
+                binding,
+                None,
+                &mut LocalPoseMut::try_new(N, velocity, None).unwrap(),
+                &mut velocities[..],
+            )
+            .unwrap();
+            for i in 0..N {
+                let expected = bits(scalar.transform(i));
+                assert_eq!(bits(clip.sample_joint(time, i, None).unwrap()), expected);
+                for blocks in &out {
+                    let view = LocalPoseRef::try_new(N, blocks, None, true).unwrap();
+                    assert_eq!(bits(view.transform(i)), expected);
+                }
+                let vbits = |v: JointVelocity| {
+                    [v.linear, v.angular].map(|x| x.to_array().map(f32::to_bits))
+                };
+                assert_eq!(vbits(velocities[i]), vbits(reference[i]));
+            }
+        }
+    }
+
     #[test]
     fn mixed_axes_and_velocity_match_scalar_bits() {
         struct Check;
@@ -1440,7 +1779,7 @@ mod tests {
                 // Include signed zeros, negative residuals, opposite hemispheres
                 // and a finite input whose sum of squares overflows.
                 let left = [
-                    [-0.0, 0.0, 0.0],
+                    [-0.0, 0.2, 0.3],
                     [0.9, -0.5, 0.3],
                     [0.2, 0.7, -0.1],
                     [1e30, 0.0, -1e30],
@@ -1459,6 +1798,27 @@ mod tests {
                         axes,
                     )
                 };
+                let edge = [
+                    [-0.0, 0.2, 0.3],
+                    [1.0, 0.0, 0.0],
+                    [f32::NAN, 0.0, 0.0],
+                    [0.8, 0.9, 0.0],
+                ];
+                for input in [edge, [[-0.0, 0.2, 0.3]; 4]] {
+                    let wide = reconstruct(input);
+                    let mut lanes = [[0.0; 8]; 4];
+                    for (dst, v) in lanes.iter_mut().zip(wide) {
+                        s.store_f32s(v, dst);
+                    }
+                    for i in 0..S::LANES {
+                        let axis = DroppedAxis::from_u8((i % 4) as u8).unwrap();
+                        let q = math::quat_reconstruct_dropped(input[i % 4], axis);
+                        assert_eq!(
+                            lanes.map(|v| v[i].to_bits()),
+                            q.to_array().map(f32::to_bits)
+                        );
+                    }
+                }
                 let a = reconstruct(left);
                 let b = reconstruct(right);
                 for alpha in [0.0, 0.125, 0.5, 0.99999] {
@@ -1466,7 +1826,7 @@ mod tests {
                     let dt = 1.0 / 30.0;
                     let q = math::simd_decode_nlerp::<S, true>(s, a, b, alpha, dt, &mut angular);
                     let mut tr = [TrBlock8::IDENTITY];
-                    store_rotations(s, &mut tr, &[0, 1, 2, 3, 4, 5, 6, 7], q);
+                    store_rotations(s, &mut tr, &[0, 1, 2, 3, 4, 5, 6, 7][..S::LANES], q);
                     let pose = LocalPoseRef::try_new(S::LANES, &tr, None, true).unwrap();
                     for (i, omega) in angular[..S::LANES].iter().enumerate() {
                         let axis = DroppedAxis::from_u8((i % 4) as u8).unwrap();

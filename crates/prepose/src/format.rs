@@ -51,6 +51,23 @@ pub const INV_65535: f32 = (1.0_f64 / 65_535.0_f64) as f32;
 /// Exact `f32` reciprocal of `65536.0` (`2^-16`, lossless power of two).
 pub const INV_65536: f32 = 1.0_f32 / 65_536.0_f32;
 
+/// Segment range endpoints, rounded after multiplying by the binary32 reciprocal.
+pub const INV_255_LUT: [f32; 256] = {
+    let mut values = [0.0; 256];
+    let mut i = 0;
+    while i < values.len() {
+        values[i] = (i as f32) * INV_255;
+        i += 1;
+    }
+    values
+};
+
+// Validated three-component tracks only. Codes 24..=29 are reserved.
+pub(crate) const BITS_PER_FMT_3: [u8; 32] = [
+    0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 0,
+    0, 0, 0, 0, 0, 128, 96,
+];
+
 /// Precomputed reciprocal table `INV_MAX[n] = RN32(1.0 / ((1 << n) - 1))` for `n in 0..=23`.
 ///
 /// Entry `0` is `0.0` (unused; `width == 0` uses [`INV_65535`]). For every `n in 1..=23`,

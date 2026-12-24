@@ -9,7 +9,7 @@ pub use verim::fp_guard::DeterministicFpGuard;
 use verim::simd::Simd;
 pub use verim::simd::{SimdLevel, SimdMode};
 
-use crate::format::{DroppedAxis, INV_255, INV_65535, INV_MAX_TABLE, SUBNORMAL_CUTOFF};
+use crate::format::{DroppedAxis, INV_255_LUT, INV_65535, INV_MAX_TABLE, SUBNORMAL_CUTOFF};
 use crate::types::DualQuat;
 
 /// Exact IEEE-754 `f32` square root routed through `verim` (bit-identical across all 5 backends).
@@ -305,22 +305,24 @@ pub fn quat_drop_canonical(q: Quat, axis: DroppedAxis) -> [f32; 3] {
 }
 
 /// Reconstruct a unit quaternion from 3 kept components `(a, b, c)` and [`DroppedAxis`].
-/// Uses clamped residual `r = ((1.0 - a^2) - b^2) - c^2`, `d = sqrt(max(+0.0, r))` and `quat_safe_norm`.
-#[inline]
-pub fn quat_reconstruct_dropped(kept: [f32; 3], axis: DroppedAxis) -> Quat {
-    let a = kept[0];
-    let b = kept[1];
-    let c = kept[2];
+/// A positive residual completes the quaternion directly, up to rounding. For a
+/// nonpositive or unordered residual, normalize with a zero dropped component
+/// and fall back to identity for non-finite inputs.
+#[inline(always)]
+pub fn quat_reconstruct_dropped([a, b, c]: [f32; 3], axis: DroppedAxis) -> Quat {
     let r = ((1.0 - (a * a)) - (b * b)) - (c * c);
-    let clamped = if r > 0.0 { r } else { 0.0 };
-    let d = sqrt_f32(clamped);
-    let raw = match axis {
+    let scatter = |a, b, c, d| match axis {
         DroppedAxis::W => Quat::from_xyzw(a, b, c, d),
         DroppedAxis::X => Quat::from_xyzw(d, a, b, c),
         DroppedAxis::Y => Quat::from_xyzw(a, d, b, c),
         DroppedAxis::Z => Quat::from_xyzw(a, b, d, c),
     };
-    quat_safe_norm(raw, Quat::IDENTITY)
+    if r > 0.0 {
+        let [x, y, z] = [a, b, c].map(canonicalize_zero_f32);
+        scatter(x, y, z, sqrt_f32(r))
+    } else {
+        quat_safe_norm(scatter(a, b, c, 0.0), Quat::IDENTITY)
+    }
 }
 
 /// Dequantize an `n`-bit unsigned integer (`1..=23`) to `[0.0, 1.0]` via [`INV_MAX_TABLE`].
@@ -339,8 +341,8 @@ pub fn dequantize_unorm16(u: u16) -> f32 {
 /// where `min_u8 * INV_255 + extent_u8 * INV_255` rounds to `1.000000119`).
 #[inline(always)]
 pub fn remap_segment_u8(norm_sample: f32, seg_min_u8: u8, seg_extent_u8: u8) -> f32 {
-    let m = (seg_min_u8 as f32) * INV_255;
-    let e = (seg_extent_u8 as f32) * INV_255;
+    let m = INV_255_LUT[seg_min_u8 as usize];
+    let e = INV_255_LUT[seg_extent_u8 as usize];
     let v = (norm_sample * e) + m;
     verim::math::clamp_f32(v, 0.0, 1.0)
 }
@@ -624,21 +626,25 @@ pub(crate) fn simd_reconstruct<S: Simd>(
     let zero = s.splat_f32(0.0);
     let one = s.splat_f32(1.0);
     let r = s.sub(s.sub(s.sub(one, s.mul(a, a)), s.mul(b, b)), s.mul(c, c));
-    let d = s.sqrt(s.select(s.cmp_gt(r, zero), r, zero));
-    let is = |i| s.cmp_eq_u32(axes, s.splat_u32(i));
-    let x = s.select(is(1), d, a);
-    let y = s.select(is(1), a, s.select(is(2), d, b));
-    let z = s.select(is(0), c, s.select(is(3), d, b));
-    let w = s.select(is(0), d, c);
-    // The residual completes a unit quaternion or clamps to zero when the
-    // kept components already have length >= 1. Only overflow needs rescaling.
-    let sq = simd_quat_dot(s, x, y, z, w, x, y, z, w);
-    if s.any_true(s.mask_not(simd_is_finite(s, sq))) {
-        let (x, y, z, w) = simd_quat_safe_norm(s, x, y, z, w, zero, zero, zero, one);
-        return [x, y, z, w];
+    let ok = s.cmp_gt(r, zero);
+    let [a, b, c] = [a, b, c].map(|v| s.canonicalize_zero(v));
+    let scatter = |d| {
+        let is = |i| s.cmp_eq_u32(axes, s.splat_u32(i));
+        let x = s.select(is(1), d, a);
+        let y = s.select(is(1), a, s.select(is(2), d, b));
+        let z = s.select(is(0), c, s.select(is(3), d, b));
+        let w = s.select(is(0), d, c);
+        [x, y, z, w]
+    };
+    if s.bitmask(ok) == (1_u32 << S::LANES) - 1 {
+        return scatter(s.sqrt(r));
     }
-    let len = s.sqrt(sq);
-    [x, y, z, w].map(|v| s.canonicalize_zero(s.div(v, len)))
+    // Good lanes retain their exact bits even beside an out-of-sphere sample.
+    let raw = scatter(s.sqrt(s.select(ok, r, zero)));
+    let [x, y, z, w] = raw;
+    let (x, y, z, w) = simd_quat_safe_norm(s, x, y, z, w, zero, zero, zero, one);
+    let normalized = [x, y, z, w];
+    core::array::from_fn(|i| s.select(ok, raw[i], normalized[i]))
 }
 
 #[inline(always)]
@@ -662,7 +668,7 @@ pub(crate) fn simd_decode_nlerp<S: Simd, const VELOCITY: bool>(
         )
     });
     let [hx, hy, hz, hw] = h;
-    // Both endpoints have already passed safe normalization. Hemisphere
+    // Reconstruction gives unit endpoints up to rounding. Hemisphere
     // alignment bounds the squared length of their convex combination below
     // by 1/2 (up to rounding), so the rescale and fallback cases cannot occur.
     let sq = simd_quat_dot(s, hx, hy, hz, hw, hx, hy, hz, hw);
@@ -697,6 +703,25 @@ pub(crate) fn simd_decode_nlerp<S: Simd, const VELOCITY: bool>(
 mod tests {
     use super::*;
     use verim::simd::Scalar4Token;
+
+    #[test]
+    fn dropped_residual_preserves_kept_bits_only_inside_the_sphere() {
+        // This input would change by one ULP under a second normalization.
+        let q = quat_reconstruct_dropped([-0.0, 0.2, 0.3], DroppedAxis::W);
+        assert_eq!(q.x.to_bits(), 0);
+        assert_eq!([q.y, q.z], [0.2, 0.3]);
+        assert_eq!(q.w, sqrt_f32((1.0 - 0.2 * 0.2) - 0.3 * 0.3));
+        assert_ne!(q, quat_safe_norm(q, Quat::IDENTITY));
+        for kept in [[1.0, -0.0, 0.0], [1.0, 0.25, 0.0], [f32::NAN, 0.0, 0.0]] {
+            let raw = Quat::from_xyzw(kept[0], kept[1], kept[2], 0.0);
+            let expected = quat_safe_norm(raw, Quat::IDENTITY);
+            let actual = quat_reconstruct_dropped(kept, DroppedAxis::W);
+            assert_eq!(
+                actual.to_array().map(f32::to_bits),
+                expected.to_array().map(f32::to_bits)
+            );
+        }
+    }
 
     #[test]
     fn constant_lerp_and_dropped_negative_zero() {

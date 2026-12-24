@@ -49,39 +49,54 @@ fn measure_chunk(
 ) -> Result<()> {
     let mut runtime = verify::Runtime::new(src);
     let mut models = vec![Affine3A::IDENTITY; src.bones.len()];
-    let mut probe = |time: SampleTime, out: &mut Vec<Sphere>| -> Result<()> {
-        runtime.sample(clip, time)?;
-        runtime.models(src, &runtime.pose, &mut models)?;
+    let mut probe = |t: usize, out: &mut Vec<Sphere>| -> Result<()> {
+        runtime.sample(
+            clip,
+            SampleTime::new((t / 2) as u32, if t % 2 == 0 { 0 } else { 32768 }),
+        )?;
+        let t = if src.closing.is_some() {
+            t
+        } else if src.raw.looping {
+            t % src.times()
+        } else {
+            t.min(src.times() - 1)
+        };
         out.clear();
-        for (b, &m) in src.bones.iter().zip(&models) {
-            if !m.is_finite() {
-                return Err(CookError::Overflow);
+        for &weight in src.weights() {
+            runtime.decoded_models(src, t, weight, &mut models)?;
+            for (b, &m) in src.bones.iter().zip(&models) {
+                if !m.is_finite() {
+                    return Err(CookError::Overflow);
+                }
+                out.push(error_metric::extent(m.into(), b.radius));
             }
-            out.push(error_metric::extent(m.into(), b.radius));
         }
         Ok(())
     };
 
     let (mut left, mut mid, mut right) = (Vec::new(), Vec::new(), Vec::new());
-    probe(SampleTime::new(src.span(first).start as u32, 0), &mut left)?;
+    probe(2 * src.span(first).start, &mut left)?;
     let mut spheres = Vec::new();
     let mut source = Vec::with_capacity(src.bones.len());
     for (i, bound) in bounds.iter_mut().enumerate() {
         spheres.clear();
         for frame in src.span(first + i) {
             // Keep the original source shells even when a fold moves the entire clip.
-            error_metric::forward(src, &mut source, |j| src.bones[j].samples[frame]);
-            for (b, map) in src.bones.iter().zip(&source) {
-                let m = map.shell;
-                let (p, r) = error_metric::extent(m, b.radius);
-                if !m.is_finite() || !r.is_finite() {
-                    return Err(CookError::Overflow);
+            for &weight in src.weights() {
+                error_metric::Probe::new(src, frame * 2, weight)
+                    .forward(&mut source, |j| src.bones[j].samples[frame]);
+                for (b, map) in src.bones.iter().zip(&source) {
+                    let m = map.shell;
+                    let (p, r) = error_metric::extent(m, b.radius);
+                    if !m.is_finite() || !r.is_finite() {
+                        return Err(CookError::Overflow);
+                    }
+                    spheres.push((p, r, 0.));
                 }
-                spheres.push((p, r, 0.));
             }
             // Runtime time normalization handles the wrap or clamped last interval.
-            probe(SampleTime::new(frame as u32, 32768), &mut mid)?;
-            probe(SampleTime::new(frame as u32 + 1, 0), &mut right)?;
+            probe(2 * frame + 1, &mut mid)?;
+            probe(2 * frame + 2, &mut right)?;
             for j in 0..left.len() {
                 let chord = (left[j].0 + right[j].0) * 0.5;
                 let sagitta = (mid[j].0 - chord).norm();

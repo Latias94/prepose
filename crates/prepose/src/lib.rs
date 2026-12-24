@@ -20,6 +20,7 @@ pub mod math;
 pub mod pose;
 pub mod root_motion;
 pub mod scalar_curves;
+pub mod shaders;
 pub mod time;
 pub mod types;
 pub mod wire;

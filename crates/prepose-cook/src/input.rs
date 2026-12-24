@@ -56,6 +56,18 @@ pub struct RawJointTrack {
     pub scale: Option<RawKeyframeTrack<Vec3>>,
 }
 
+/// Reference poses used to optimize and certify an additive layer at full and half weight.
+/// The base is external to the encoded clip. Supply the same base during playback.
+#[derive(Clone, Debug)]
+pub enum RawAdditiveBase {
+    /// One local transform per skeleton joint, held for the entire clip.
+    Pose(Vec<Transform>),
+    /// One track per joint. Missing channels inherit the skeleton rest pose.
+    /// Keys are resampled at the layer's rate and duration, then interpolated
+    /// between frames using the same STEP and linear rules as playback.
+    Tracks(Vec<RawJointTrack>),
+}
+
 /// A synchronized scalar curve, e.g. a morph weight.
 #[derive(Clone, Debug)]
 pub struct RawScalarTrack {
@@ -96,6 +108,9 @@ pub struct RawClip {
     pub default_pose_source: DefaultPoseSource,
     /// Composition convention for the stored transforms.
     pub additive_mode: AdditiveMode,
+    /// Optional external base for additive error measurement. Requires an additive mode.
+    /// With `None`, errors are measured on the stored transforms alone.
+    pub additive_base: Option<RawAdditiveBase>,
     /// One entry per skeleton joint.
     pub joints: Vec<RawJointTrack>,
     /// Optional uncompressed trajectory.
@@ -112,6 +127,7 @@ impl Default for RawClip {
             looping: false,
             default_pose_source: DefaultPoseSource::Identity,
             additive_mode: AdditiveMode::None,
+            additive_base: None,
             joints: vec![],
             root_motion: None,
             scalars: vec![],
@@ -284,6 +300,8 @@ pub enum CookError {
     },
     /// Invalid source or configuration.
     Invalid(&'static str),
+    /// An additive reference is incompatible with the requested operation.
+    InvalidInput(&'static str),
     /// Size or numeric range exceeded.
     Overflow,
     /// The output did not match its wire contract.
@@ -306,7 +324,7 @@ impl core::fmt::Display for CookError {
                 f,
                 "output size {actual_bytes} bytes exceeds {max_bytes} bytes"
             ),
-            Self::Invalid(s) => f.write_str(s),
+            Self::Invalid(s) | Self::InvalidInput(s) => f.write_str(s),
             Self::Overflow => f.write_str("clip size or numeric overflow"),
             Self::Verification => f.write_str("invalid encoded clip"),
         }

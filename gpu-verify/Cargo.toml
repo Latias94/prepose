@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "gpu-verify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["bytemuck"]
+bytemuck = ["dep:bytemuck"]
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"], optional = true }
+
+[dev-dependencies]
+prepose = { path = "../crates/prepose", features = ["std", "bytemuck"] }
+prepose-cook = { path = "../crates/prepose-cook" }
+glam = { version = "0.34", features = ["std", "bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+wgpu = { version = "31", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"] }
+pollster = "0.4"
+naga = { version = "31", features = ["wgsl-in"] }
+
+[profile.dev]
+debug = 0

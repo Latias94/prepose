@@ -233,7 +233,7 @@ pub fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
 /// intermediate local/subtractive/mesh-space additive + `FullAffine` & `IgnoreParentScale`
 /// skinning + rigid `DualQuat` + forward/backward multi-cycle SE(3) root motion + scalars.
 pub const GOLDEN_PIPELINE_BLAKE3: &str =
-    "72befe381ab287f9d8306f61bed6df93d973c4006d911ef72771130c875fc327";
+    "1010187e21f547d1031e34286b44797b575619a9af9564ca1ea5ef961b49964f";
 
 /// Verified dispatch levels and common digest for the current target.
 #[derive(Debug)]

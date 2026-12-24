@@ -96,6 +96,7 @@ pub(crate) struct ClosingFrame {
     pub root: Option<[f32; 7]>,
 }
 pub(crate) struct SourceClip<'a> {
+    pub additive_base: Option<BaseSamples>,
     pub closing: Option<ClosingFrame>,
     pub raw: &'a RawClip,
     pub config: &'a CookConfig,
@@ -109,6 +110,13 @@ pub(crate) struct SourceClip<'a> {
     pub diagnostics: Vec<CookDiagnostic>,
 }
 impl SourceClip<'_> {
+    pub fn weights(&self) -> &'static [f32] {
+        if self.additive_base.is_some() {
+            &[1., 0.5]
+        } else {
+            &[1.]
+        }
+    }
     pub fn segments(&self) -> usize {
         self.n.div_ceil(1 << self.shift)
     }
@@ -116,8 +124,12 @@ impl SourceClip<'_> {
         (i << self.shift)..self.n.min((i + 1) << self.shift)
     }
     pub fn times(&self) -> usize {
-        (2 * self.n).saturating_sub(usize::from(!self.raw.looping || self.n < 2))
+        probe_count(self.n, self.raw.looping)
     }
+}
+
+fn probe_count(n: usize, looping: bool) -> usize {
+    (2 * n).saturating_sub(usize::from(!looping || n < 2))
 }
 
 type Rate = (u32, u32);
@@ -406,9 +418,9 @@ pub fn compute_skeleton_hash(skeleton: &RawSkeleton) -> u64 {
     }
     hash
 }
-fn grid(clip: &RawClip, rate: Rate) -> Result<usize> {
+fn validate_joints(joints: &[RawJointTrack], rate: Rate) -> Result<usize> {
     let mut n = 0;
-    for j in &clip.joints {
+    for j in joints {
         if let Some(t) = &j.rotation {
             n = n.max(validate(t, rate)?)
         }
@@ -416,6 +428,142 @@ fn grid(clip: &RawClip, rate: Rate) -> Result<usize> {
             n = n.max(validate(t, rate)?)
         }
     }
+    Ok(n)
+}
+
+/// Time-major half-frame grid. A static base stores just one row. Keep the
+/// original closing interval even when the delta clip loses a duplicate key.
+pub(crate) struct BaseSamples {
+    poses: Vec<Transform>,
+    models: Vec<Affine>,
+    count: usize,
+}
+
+fn normalized_rotation(q: Quat) -> Result<Quat> {
+    Ok(Quat::from_array(narrow(unit(q.wide())?)?))
+}
+
+fn checked_base(x: Transform) -> Result<Transform> {
+    if !x.is_finite() || x.scale.abs().min_element() == 0. {
+        return Err(Invalid("nonfinite or singular additive base"));
+    }
+    Ok(x)
+}
+
+impl BaseSamples {
+    pub fn new(
+        sk: &RawSkeleton,
+        base: &RawAdditiveBase,
+        clip: &RawClip,
+        n: usize,
+        mesh: bool,
+    ) -> Result<Self> {
+        let count = sk.parents.len();
+        let poses = match base {
+            RawAdditiveBase::Pose(pose) => {
+                if pose.len() != count {
+                    return Err(Invalid("invalid base pose length"));
+                }
+                pose.iter()
+                    .map(|&x| {
+                        checked_base(Transform {
+                            rotation: normalized_rotation(x.rotation)?,
+                            ..x
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            RawAdditiveBase::Tracks(tracks) => {
+                if tracks.len() != count {
+                    return Err(Invalid("invalid base track count"));
+                }
+                let rate = (clip.sample_rate_num, clip.sample_rate_den);
+                validate_joints(tracks, rate)?;
+                let times = probe_count(n, clip.looping);
+                let mut poses = vec![Transform::IDENTITY; times * count];
+                for (j, track) in tracks.iter().enumerate() {
+                    let mut rest = sk.rest_pose[j];
+                    rest.rotation = normalized_rotation(rest.rotation)?;
+                    if let Some(
+                        RawKeyframeTrack::Uniform(keys)
+                        | RawKeyframeTrack::Sparse { values: keys, .. },
+                    ) = &track.scale
+                    {
+                        if keys.iter().any(|s| s.abs().min_element() == 0.) {
+                            return Err(Invalid("singular base scale key"));
+                        }
+                    }
+                    for f in 0..n {
+                        let mut x = rest;
+                        if let Some(q) = &track.rotation {
+                            x.rotation = Quat::from_array(narrow(sample(q, f, rate)?)?);
+                        }
+                        if let Some(p) = &track.translation {
+                            x.translation = Vec3::from_slice(&narrow(sample(p, f, rate)?)?);
+                        }
+                        if let Some(s) = &track.scale {
+                            x.scale = Vec3::from_slice(&narrow(sample(s, f, rate)?)?);
+                        }
+                        poses[2 * f * count + j] = checked_base(x)?;
+                    }
+                    let step = joint_steps(track);
+                    for t in (1..times).step_by(2) {
+                        let a = poses[(t - 1) * count + j];
+                        let b = poses[((t + 1) % times) * count + j];
+                        poses[t * count + j] = checked_base(error_metric::blend(a, b, 0.5, step))?;
+                    }
+                }
+                poses
+            }
+        };
+        let mut models: Vec<Affine> = Vec::new();
+        if mesh && count != 0 {
+            models.reserve(poses.len());
+            for frame in poses.chunks_exact(count) {
+                let start = models.len();
+                for (x, &parent) in frame.iter().zip(&sk.parents) {
+                    let r = Affine::rotation(x.rotation.to_array().map(f64::from));
+                    models.push(if parent == NO_PARENT {
+                        r
+                    } else {
+                        models[start + parent as usize].concat(r)
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            poses,
+            models,
+            count,
+        })
+    }
+
+    fn row(&self, t: usize) -> core::ops::Range<usize> {
+        let start = if self.poses.len() == self.count {
+            0
+        } else {
+            t * self.count
+        };
+        start..start + self.count
+    }
+    pub fn pose(&self, t: usize) -> &[Transform] {
+        &self.poses[self.row(t)]
+    }
+    pub fn model(&self, t: usize, j: usize) -> Affine {
+        self.models[self.row(t).start + j]
+    }
+}
+
+fn joint_steps(joint: &RawJointTrack) -> [bool; 3] {
+    [
+        joint.rotation.as_ref().is_some_and(step),
+        joint.translation.as_ref().is_some_and(step),
+        joint.scale.as_ref().is_some_and(step),
+    ]
+}
+
+fn grid(clip: &RawClip, rate: Rate) -> Result<usize> {
+    let mut n = validate_joints(&clip.joints, rate)?;
     if let Some(root) = &clip.root_motion {
         n = n
             .max(validate(&root.rotations, rate)?)
@@ -474,7 +622,13 @@ fn validate_rule(rule: BonePrecisionRule) -> Result<()> {
 fn check_working_set(raw: &RawClip, frames: usize, limit: usize) -> Result<()> {
     // Global folding retains both the reference grid and a subtree cache at
     // integer and half frames. Include local poses, track values and scratch.
-    let bone_bytes = error_metric::working_bytes_per_bone_frame();
+    let mut bone_bytes = error_metric::working_bytes_per_bone_frame();
+    if raw.additive_base.is_some() {
+        // Two additional half-weight FK grids plus the external pose and its
+        // unscaled model rotations at keys and midpoints.
+        bone_bytes +=
+            2 * (size_of::<error_metric::Maps>() + size_of::<Transform>() + size_of::<Affine>());
+    }
     let scalar_bytes = size_of::<(f32, bool)>() + 2 * size_of::<Value>();
     let root_bytes = if raw.root_motion.is_some() {
         size_of::<(Point, Wide, [f32; 7])>()
@@ -496,11 +650,78 @@ fn check_working_set(raw: &RawClip, frames: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
+// Reach is defined by the composed local offsets and scales. In compensated
+// FK, only the immediate child offset inherits the parent's scale.
+fn shell_samples<'a>(
+    src: &'a SourceClip,
+    j: usize,
+    rest: Transform,
+) -> impl Iterator<Item = (Point, f64)> + 'a {
+    let bone = &src.bones[j];
+    let count = if src.additive_base.is_some() {
+        src.times()
+    } else {
+        src.n
+    };
+    let dimensions = |x: Transform| {
+        (
+            Point::from(x.translation),
+            f64::from(x.scale.abs().max_element()),
+        )
+    };
+    (0..count)
+        .flat_map(move |t| {
+            src.weights().iter().map(move |&w| {
+                if let Some(base) = &src.additive_base {
+                    let delta = error_metric::reference(bone, t);
+                    let (offset, scale) =
+                        error_metric::additive_offset_scale(base.pose(t)[j], delta, w.into());
+                    (offset, scale.into_iter().map(f64::abs).fold(0., f64::max))
+                } else {
+                    dimensions(bone.samples[t])
+                }
+            })
+        })
+        .chain([dimensions(rest)])
+}
+
+fn propagate_shells(src: &mut SourceClip, rest: &[Transform]) -> Result<()> {
+    let max_scale: Vec<_> = rest
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| shell_samples(src, i, x).map(|(_, s)| s).fold(0., f64::max))
+        .collect();
+    for i in (0..src.bones.len()).rev() {
+        if let Some(p) = src.bones[i].parent {
+            let mut reach = 0.0_f64;
+            let bone = &src.bones[i];
+            for (offset, scale) in shell_samples(src, i, rest[i]) {
+                let extent = match src.config.scale_inheritance {
+                    ScaleInheritance::FullAffine => offset.norm() + bone.shell * scale,
+                    ScaleInheritance::IgnoreParentScale => {
+                        let tail = (bone.radius * scale).max(bone.shell);
+                        max_scale[p] * offset.norm() + tail
+                    }
+                };
+                if !extent.is_finite() {
+                    return Err(Overflow);
+                }
+                reach = reach.max(extent);
+            }
+            src.bones[p].shell = src.bones[p].shell.max(reach);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare<'a>(
     sk: &RawSkeleton,
     raw: &'a RawClip,
     config: &'a CookConfig,
 ) -> Result<SourceClip<'a>> {
+    if raw.additive_base.is_some() && raw.additive_mode == AdditiveMode::None {
+        return Err(CookError::InvalidInput("a base requires an additive mode"));
+    }
     let count = sk.parents.len();
     if count > MAX_JOINTS
         || raw.scalars.len() > MAX_SCALAR_TRACKS
@@ -549,7 +770,7 @@ pub(crate) fn prepare<'a>(
         if !x.is_finite() {
             return Err(Invalid("nonfinite rest transform"));
         }
-        x.rotation = Quat::from_array(narrow(unit(x.rotation.wide())?)?);
+        x.rotation = normalized_rotation(x.rotation)?;
         x.scale = floor(x.scale, config.scale_floor, &mut changed);
         let (raw_default, default) =
             if raw.default_pose_source == DefaultPoseSource::SkeletonBindPose {
@@ -611,49 +832,11 @@ pub(crate) fn prepare<'a>(
             parent,
             children: vec![],
             samples,
-            step: [
-                joint.rotation.as_ref().is_some_and(step),
-                joint.translation.as_ref().is_some_and(step),
-                joint.scale.as_ref().is_some_and(step),
-            ],
+            step: joint_steps(joint),
             radius,
             shell: radius,
             tolerance: rule.error_tolerance as f64,
         });
-    }
-    // In compensated FK each local scale acts only on its own shell and
-    // immediate child offsets. Propagate the remaining reach in rigid axes.
-    let max_scale: Vec<_> = bones
-        .iter()
-        .zip(&rest)
-        .map(|(b, x)| {
-            b.samples
-                .iter()
-                .chain([x])
-                .map(|x| x.scale.abs().max_element() as f64)
-                .fold(0., f64::max)
-        })
-        .collect();
-    for i in (0..count).rev() {
-        if let Some(p) = bones[i].parent {
-            let mut reach = 0.0_f64;
-            for x in bones[i].samples.iter().chain([&rest[i]]) {
-                let offset = Point::from(x.translation).norm();
-                let scale = x.scale.abs().max_element() as f64;
-                let extent = match config.scale_inheritance {
-                    ScaleInheritance::FullAffine => offset + bones[i].shell * scale,
-                    ScaleInheritance::IgnoreParentScale => {
-                        let tail = (bones[i].radius * scale).max(bones[i].shell);
-                        max_scale[p] * offset + tail
-                    }
-                };
-                reach = reach.max(extent);
-            }
-            if !reach.is_finite() {
-                return Err(Overflow);
-            }
-            bones[p].shell = bones[p].shell.max(reach);
-        }
     }
     let root = raw
         .root_motion
@@ -669,7 +852,21 @@ pub(crate) fn prepare<'a>(
     let hash = sk
         .skeleton_hash
         .unwrap_or_else(|| compute_skeleton_hash(sk));
+    let additive_base = raw
+        .additive_base
+        .as_ref()
+        .map(|base| {
+            BaseSamples::new(
+                sk,
+                base,
+                raw,
+                n,
+                raw.additive_mode == AdditiveMode::MeshSpace,
+            )
+        })
+        .transpose()?;
     let mut source = SourceClip {
+        additive_base,
         closing: None,
         raw,
         config,
@@ -682,6 +879,7 @@ pub(crate) fn prepare<'a>(
         uniform,
         diagnostics,
     };
+    propagate_shells(&mut source, &rest)?;
     if raw.looping
         && config.deduplicate_loop_end_frame
         && n >= 2

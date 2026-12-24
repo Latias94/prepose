@@ -3,7 +3,10 @@
 use super::*;
 use CookError::Verification;
 use glam::Affine3A;
-use prepose::{ClipBindingRef, ClipView, LocalPose, RootTime, SampleTime, SkeletonView};
+use prepose::{
+    AdditivePoseRef, ClipBindingRef, ClipView, LocalPose, PoseBlender, RootTime, SampleTime,
+    SkeletonView,
+};
 use preprocess::{root_matches, root_transform};
 
 fn check(ok: bool) -> Result<()> {
@@ -14,12 +17,21 @@ fn check(ok: bool) -> Result<()> {
 pub(crate) struct Runtime {
     parents: Vec<u16>,
     rest: LocalPose,
-    pub pose: LocalPose,
+    pose: LocalPose,
+    composed: LocalPose,
+    model_rotations: Vec<Quat>,
 }
 impl Runtime {
     pub fn new(src: &SourceClip) -> Self {
         let rest: Vec<_> = src.bones.iter().map(|b| b.raw_default).collect();
+        let count = if src.additive_base.is_some() {
+            rest.len()
+        } else {
+            0
+        };
         Self {
+            composed: LocalPose::identity(count, true),
+            model_rotations: vec![Quat::IDENTITY; count],
             parents: src
                 .bones
                 .iter()
@@ -41,7 +53,45 @@ impl Runtime {
         )
         .map_err(|_| Verification)
     }
-    pub fn models(&self, src: &SourceClip, pose: &LocalPose, out: &mut [Affine3A]) -> Result<()> {
+    pub fn decoded_models(
+        &mut self,
+        src: &SourceClip,
+        t: usize,
+        weight: f32,
+        out: &mut [Affine3A],
+    ) -> Result<()> {
+        let Some(base) = &src.additive_base else {
+            return self.models(src, &self.pose, out);
+        };
+        let mut pose = self.composed.as_mut();
+        pose.copy_from_transforms(base.pose(t))
+            .map_err(|_| Verification)?;
+        let delta = AdditivePoseRef::from_local_ref(self.pose.as_ref());
+        let config = Default::default();
+        match src.raw.additive_mode {
+            AdditiveMode::LocalRightMul => {
+                PoseBlender::apply_additive_local(&mut pose, delta, weight, None, None, &config)
+            }
+            AdditiveMode::MeshSpace => PoseBlender::apply_additive_mesh_space(
+                &SkeletonView {
+                    parents: &self.parents,
+                    rest_pose: self.rest.as_ref(),
+                    skeleton_hash: src.hash,
+                },
+                &mut pose,
+                delta,
+                weight,
+                None,
+                None,
+                &config,
+                &mut self.model_rotations,
+            ),
+            AdditiveMode::None => return Err(Verification),
+        }
+        .map_err(|_| Verification)?;
+        self.models(src, &self.composed, out)
+    }
+    fn models(&self, src: &SourceClip, pose: &LocalPose, out: &mut [Affine3A]) -> Result<()> {
         let skeleton = SkeletonView {
             parents: &self.parents,
             rest_pose: self.rest.as_ref(),
@@ -185,8 +235,7 @@ fn measure(
     let mut actual = Vec::with_capacity(n);
 
     let mut stats = Stats::default();
-    let mut errors = errors.iter_mut();
-    for t in times {
+    for (i, t) in times.enumerate() {
         let frame = (t / 2) % src.n;
         let fraction = if t % 2 != 0 { 32_768 } else { 0 };
         let sample_time = SampleTime::new(frame as u32, fraction);
@@ -194,34 +243,46 @@ fn measure(
         for (j, x) in locals.iter_mut().enumerate() {
             *x = reference_local(src, j, t);
         }
-        reference_pose
-            .as_mut()
-            .copy_from_transforms(&locals)
-            .map_err(|_| Verification)?;
-        runtime.models(src, &reference_pose, &mut rt_ref)?;
-        runtime.models(src, &runtime.pose, &mut rt_act)?;
+        if src.additive_base.is_none() {
+            reference_pose
+                .as_mut()
+                .copy_from_transforms(&locals)
+                .map_err(|_| Verification)?;
+            runtime.models(src, &reference_pose, &mut rt_ref)?;
+        }
         if !src.scalars.is_empty() {
             clip.sample_scalars(sample_time, &mut scalar_buf)
                 .map_err(|_| Verification)?;
         }
 
-        error_metric::forward(src, &mut reference, |j| locals[j]);
+        let frame_errors = &mut errors[i * n..(i + 1) * n];
+        for &weight in src.weights() {
+            runtime.decoded_models(src, t, weight, &mut rt_act)?;
+            let probe = error_metric::Probe::new(src, t, weight);
+            probe.forward(&mut reference, |j| locals[j]);
+            let pose = runtime.pose.as_ref();
+            probe.forward(&mut actual, |j| pose.transform(j));
+            for (j, b) in src.bones.iter().enumerate() {
+                // For external bases the real f32 blend and FK must themselves
+                // meet the f64 reference budget, including rounding error.
+                let expected = if src.additive_base.is_some() {
+                    reference[j].shell
+                } else {
+                    rt_ref[j].into()
+                };
+                let e = error_metric::error(reference[j].shell, actual[j].shell, b.shell)
+                    .max(error_metric::error(expected, rt_act[j].into(), b.shell));
+                frame_errors[j] = frame_errors[j].max(e);
+            }
+        }
         let pose = runtime.pose.as_ref();
-        error_metric::forward(src, &mut actual, |j| pose.transform(j));
         for (j, b) in src.bones.iter().enumerate() {
-            // Both paths map any non-finite matrix to infinite shell error.
-            let e = error_metric::error(reference[j].shell, actual[j].shell, b.shell)
-                .max(error_metric::error(
-                    rt_ref[j].into(),
-                    rt_act[j].into(),
-                    b.shell,
-                ))
-                .max(error_metric::additive_error(
-                    src,
-                    locals[j].rotation,
-                    pose.rotation(j),
-                    b.shell,
-                ));
+            let e = frame_errors[j].max(error_metric::additive_error(
+                src,
+                locals[j].rotation,
+                pose.rotation(j),
+                b.shell,
+            ));
             let mut ok = e <= b.tolerance;
             if t % 2 == 0 {
                 ok &=
@@ -236,7 +297,7 @@ fn measure(
                     stats.failed.push((right, j));
                 }
             }
-            *errors.next().unwrap() = e;
+            frame_errors[j] = e;
             stats.ratio = stats.ratio.max(e / b.tolerance);
         }
         for (id, c) in src.scalars.iter().enumerate() {

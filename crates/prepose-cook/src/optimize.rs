@@ -30,16 +30,19 @@ fn can_project_scales(src: &SourceClip) -> bool {
     let mut reference = Vec::with_capacity(src.bones.len());
     let mut projected = Vec::with_capacity(src.bones.len());
     (0..src.times()).all(|t| {
-        error_metric::forward(src, &mut reference, |j| {
-            error_metric::reference(&src.bones[j], t)
-        });
-        error_metric::forward(src, &mut projected, |j| {
-            let mut x = error_metric::reference(&src.bones[j], t);
-            x.scale = Vec3::splat(x.scale.x);
-            x
-        });
-        src.bones.iter().enumerate().all(|(j, b)| {
-            error_metric::error(reference[j].shell, projected[j].shell, b.shell) <= b.tolerance
+        src.weights().iter().all(|&weight| {
+            let probe = error_metric::Probe::new(src, t, weight);
+            probe.forward(&mut reference, |j| {
+                error_metric::reference(&src.bones[j], t)
+            });
+            probe.forward(&mut projected, |j| {
+                let mut x = error_metric::reference(&src.bones[j], t);
+                x.scale = Vec3::splat(x.scale.x);
+                x
+            });
+            src.bones.iter().enumerate().all(|(j, b)| {
+                error_metric::error(reference[j].shell, projected[j].shell, b.shell) <= b.tolerance
+            })
         })
     })
 }

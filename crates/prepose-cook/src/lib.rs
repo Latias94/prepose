@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod additive;
 mod error_metric;
 mod input;
 mod metadata;
@@ -11,6 +12,7 @@ mod preprocess;
 mod quantize;
 mod verify;
 
+pub use additive::compute_additive_clip;
 pub use glam::{Quat, Vec3};
 pub use input::*;
 pub use prepose;
@@ -50,6 +52,10 @@ fn interpolate(a: Value, b: Value, alpha: f32, rotation: bool) -> Value {
 }
 
 /// Compress and independently certify a clip. Inspect `precision_outcome` before shipping.
+///
+/// With a [`RawClip::additive_base`], certification compares the runtime blend
+/// and FK to the composed reference at weights 1 and 0.5. If full-precision
+/// recovery cannot meet the budget, this returns [`CookError::Verification`].
 pub fn cook(skeleton: &RawSkeleton, clip: &RawClip, config: &CookConfig) -> Result<CookReport> {
     let source = preprocess::prepare(skeleton, clip, config)?;
     let report = encode(&source);
@@ -96,6 +102,9 @@ fn encode(source: &SourceClip) -> Result<CookReport> {
     drop(plan);
     let recovery = optimize::recover_all(source, scalar_failure);
     let (report, _, _) = verify::certify(source, pack::pack(source, &recovery)?)?;
+    if source.additive_base.is_some() && report.precision_outcome != PrecisionOutcome::Certified {
+        return Err(CookError::Verification);
+    }
     Ok(report)
 }
 /// Alias for [`cook`].

@@ -353,6 +353,7 @@ pub fn make_humanoid_fixture(
         looping: true,
         default_pose_source: prepose::DefaultPoseSource::SkeletonBindPose,
         additive_mode: prepose::AdditiveMode::None,
+        additive_base: None,
         joints,
         root_motion: Some(RawRootMotion {
             translations: RawKeyframeTrack::Uniform(root_t),

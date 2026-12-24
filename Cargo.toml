@@ -9,6 +9,7 @@ members = [
 exclude = [
     "crates/verim",
     "fuzz",
+    "gpu-verify",
     "shootout/rust-runner",
 ]
 
