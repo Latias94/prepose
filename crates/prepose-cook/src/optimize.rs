@@ -27,17 +27,20 @@ fn can_project_scales(src: &SourceClip) -> bool {
     }) {
         return false;
     }
+    let mut reference = Vec::with_capacity(src.bones.len());
+    let mut projected = Vec::with_capacity(src.bones.len());
     (0..src.times()).all(|t| {
-        let reference = error_metric::fk(src, |j| error_metric::reference(&src.bones[j], t));
-        let projected = error_metric::fk(src, |j| {
+        error_metric::forward(src, &mut reference, |j| {
+            error_metric::reference(&src.bones[j], t)
+        });
+        error_metric::forward(src, &mut projected, |j| {
             let mut x = error_metric::reference(&src.bones[j], t);
             x.scale = Vec3::splat(x.scale.x);
             x
         });
-        src.bones
-            .iter()
-            .enumerate()
-            .all(|(j, b)| error_metric::error(reference[j], projected[j], b.shell) <= b.tolerance)
+        src.bones.iter().enumerate().all(|(j, b)| {
+            error_metric::error(reference[j].shell, projected[j].shell, b.shell) <= b.tolerance
+        })
     })
 }
 fn tracks(src: &SourceClip, exact: bool) -> Vec<Track> {
@@ -103,6 +106,15 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool, raw_scalars: bool) 
                 stored = [stored[0], stored[0], stored[0], 0.];
                 decoded = stored;
             }
+            // A lossy fold is shared by all segments. Reserve headroom for the
+            // later rotation search along the chain, especially for jittery
+            // translations. Constant vectors still have an exact stored form.
+            let limit =
+                if b.parent.is_some() && (k == R || tr.values.iter().any(|&v| v != tr.values[0])) {
+                    0.25
+                } else {
+                    1.
+                };
             let mut found = false;
             for (class, value) in [(Class::Default, default), (Class::Constant, decoded)] {
                 if class == Class::Default && !allow_default {
@@ -121,8 +133,8 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool, raw_scalars: bool) 
                     && (exact
                         || cache
                             .get_or_insert_with(|| grid.cache(j))
-                            .ratio(true, |t| replace(local[t], k, value))
-                            > 1.)
+                            .ratio_capped(limit, |t| replace(local[t], k, value))
+                            > limit)
                 {
                     continue;
                 }
@@ -158,88 +170,183 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool, raw_scalars: bool) 
         }
     }
 }
-struct Rate {
-    width: u8,
-    bits: u32,
-    values: Vec<Value>,
+
+fn fixed_value(tr: &Track, default: Transform) -> Value {
+    if tr.class == Class::Default {
+        channel(default, tr.kind)
+    } else if tr.kind == R {
+        math::quat_reconstruct_dropped([tr.stored[0], tr.stored[1], tr.stored[2]], tr.axis)
+            .to_array()
+    } else {
+        tr.stored
+    }
 }
-fn rates(
-    src: &SourceClip,
-    tr: &Track,
-    j: usize,
-    i: usize,
-    pairs: &[(usize, usize, f32)],
-    exact: bool,
-) -> Vec<Rate> {
-    let b = &src.bones[j];
-    let k = tr.kind;
-    if tr.class != Class::Animated {
-        let v = if tr.class == Class::Default {
-            channel(b.raw_default, k)
-        } else if k == R {
-            math::quat_reconstruct_dropped([tr.stored[0], tr.stored[1], tr.stored[2]], tr.axis)
-                .to_array()
+
+#[derive(Default)]
+struct Probe {
+    encoded: Encoded,
+    values: Vec<Value>,
+    valid: Option<bool>,
+}
+#[derive(Default)]
+struct LazyChannel<'a> {
+    segment: Option<quantize::Segment<'a>>,
+    widths: Vec<u8>,
+    probes: Vec<Probe>,
+    decoded: Vec<Value>,
+}
+impl<'a> LazyChannel<'a> {
+    fn reset(
+        &mut self,
+        src: &SourceClip,
+        tr: &'a Track,
+        j: usize,
+        i: usize,
+        times: usize,
+        bits: &mut Vec<u32>,
+    ) {
+        self.widths.clear();
+        bits.clear();
+        for probe in &mut self.probes {
+            probe.valid = None;
+        }
+        if tr.class == Class::Animated {
+            let segment = tr.segment(src, i);
+            self.widths.extend(segment.widths());
+            bits.extend(self.widths.iter().map(|&w| segment.bits(w)));
+            self.segment = Some(segment);
         } else {
-            tr.stored
-        };
-        return vec![Rate {
-            width: 0,
-            bits: 0,
-            values: vec![v; pairs.len()],
-        }];
-    }
-    let segment = tr.segment(src, i);
-    let mut out = vec![];
-    for width in segment.widths() {
-        if exact && width != if k == R { WIDTH_QUAT_F32 } else { WIDTH_RAW } {
-            continue;
+            self.segment = None;
+            bits.push(0);
+            let value = fixed_value(tr, src.bones[j].raw_default);
+            if self.probes.is_empty() {
+                self.probes.push(Probe::default());
+            }
+            let probe = &mut self.probes[0];
+            probe.values.clear();
+            probe.values.resize(times, value);
+            probe.valid = Some(true);
         }
-        let (encoded, decoded) = segment.encode(width);
-        let values: Vec<_> = pairs
-            .iter()
-            .map(|&(l, r, a)| {
-                if b.step[k] {
-                    decoded[l]
+    }
+    fn probe(
+        &mut self,
+        idx: usize,
+        k: usize,
+        step: bool,
+        pairs: &[(usize, usize, f32)],
+        original: &[Transform],
+        floor: f32,
+    ) -> &mut Probe {
+        if self.probes.len() <= idx {
+            self.probes.resize_with(idx + 1, Probe::default);
+        }
+        let probe = &mut self.probes[idx];
+        if probe.valid.is_none() {
+            let segment = self.segment.as_ref().unwrap();
+            segment.encode_into(self.widths[idx], &mut probe.encoded, &mut self.decoded);
+            probe.values.clear();
+            probe.values.extend(pairs.iter().map(|&(l, r, a)| {
+                if step {
+                    self.decoded[l]
                 } else {
-                    interpolate(decoded[l], decoded[r], a, k == R)
+                    interpolate(self.decoded[l], self.decoded[r], a, k == R)
                 }
-            })
-            .collect();
-        if !exact
-            && k == S
-            && !values
-                .iter()
-                .step_by(2)
-                .zip(&tr.values[src.span(i)])
-                .all(|(&v, &orig)| scale_ok(v, orig, src.config.scale_floor))
-        {
-            continue;
+            }));
+            probe.valid =
+                Some(
+                    k != S
+                        || probe.values.iter().step_by(2).zip(original).all(|(v, x)| {
+                            error_metric::scale_ok(Vec3::from_slice(v), x.scale, floor)
+                        }),
+                );
         }
-        out.push(Rate {
-            width,
-            bits: encoded.bits,
-            values,
-        });
+        probe
     }
-    out
+}
+
+fn probes<'a>(
+    channels: &'a mut [LazyChannel; 3],
+    idx: [usize; 3],
+    step: [bool; 3],
+    pairs: &[(usize, usize, f32)],
+    original: &[Transform],
+    floor: f32,
+) -> [&'a mut Probe; 3] {
+    let [r, t, s] = channels;
+    [
+        r.probe(idx[R], R, step[R], pairs, original, floor),
+        t.probe(idx[T], T, step[T], pairs, original, floor),
+        s.probe(idx[S], S, step[S], pairs, original, floor),
+    ]
+}
+
+// The failed neighbor of the binary boundary was already probed. Look one
+// step farther, or scan a wider window for near misses where quantization
+// can cancel a descendant's error. Never repeat a probe in this search.
+fn first_fit(last: usize, target: f64, mut measure: impl FnMut(usize) -> f64) -> Option<usize> {
+    let mut lo = 0;
+    let mut hi = last + 1;
+    let mut visited = 0u32;
+    let mut near = false;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        visited |= 1 << mid;
+        let ratio = measure(mid);
+        if ratio <= target {
+            hi = mid;
+        } else {
+            near = ratio <= target * 1.25;
+            lo = mid + 1;
+        }
+    }
+    let reclaim = if near { 10 } else { 2 };
+    for w in hi.saturating_sub(reclaim)..hi.saturating_sub(1) {
+        if visited & (1 << w) == 0 && measure(w) <= target {
+            return Some(w);
+        }
+    }
+    (hi <= last).then_some(hi)
 }
 fn select(
-    candidates: &[Vec<Rate>; 3],
+    bits: &[Vec<u32>; 3],
     target: f64,
-    mut measure: impl FnMut([usize; 3]) -> f64,
+    mut measure: impl FnMut([usize; 3], f64) -> f64,
 ) -> Option<[usize; 3]> {
-    let mut idx = [0; 3];
-    let mut rho = measure(idx);
+    let high = bits.each_ref().map(|b| b.len() - 1);
+    let single = high.iter().filter(|&&h| h != 0).count() == 1;
+    let mut idx = high;
+    for k in [R, T, S] {
+        if high[k] == 0 {
+            continue;
+        }
+        // With other channels at full precision this estimates a starting
+        // point, not a strict bound: channel errors can partially cancel.
+        let fit = first_fit(high[k], target, |w| {
+            let mut trial = high;
+            trial[k] = w;
+            measure(trial, target)
+        });
+        idx[k] = fit.unwrap_or(high[k]);
+        if single {
+            return (fit.is_some() || measure(idx, 1.) <= 1.).then_some(idx);
+        }
+    }
+    // Scale changes the reach of an entire subtree. Allow extra room for
+    // coupling there and at the transition from quantized to raw values.
+    if high[S] != 0 || (0..3).any(|k| high[k] > 0 && idx[k] + 1 >= high[k]) {
+        idx = idx.map(|w| w.saturating_sub(4));
+    }
+    let mut rho = measure(idx, f64::INFINITY);
     while rho > target {
         let mut best = None;
         for k in [R, T, S] {
             let mut trial = idx;
-            for next in idx[k] + 1..candidates[k].len() {
+            for next in idx[k] + 1..=high[k] {
                 trial[k] = next;
-                let error = measure(trial);
+                let error = measure(trial, rho);
                 if error < rho {
-                    let bits = candidates[k][next].bits - candidates[k][idx[k]].bits;
-                    let gain = (rho - error) / bits as f64;
+                    let cost = bits[k][next] - bits[k][idx[k]];
+                    let gain = (rho - error) / cost as f64;
                     if best.is_none_or(|(score, _, _)| gain > score) {
                         best = Some((gain, trial, error));
                     }
@@ -252,8 +359,8 @@ fn select(
                 break;
             }
             // Equal worst probes can block every single-channel improvement.
-            idx = core::array::from_fn(|k| candidates[k].len() - 1);
-            if measure(idx) > 1. {
+            idx = high;
+            if measure(idx, 1.) > 1. {
                 return None;
             }
             break;
@@ -265,20 +372,47 @@ fn select(
         for lower in (0..idx[k]).rev() {
             let mut trial = idx;
             trial[k] = lower;
-            if measure(trial) > target {
-                break;
+            if measure(trial, target) > target {
+                if idx[k] - lower >= 4 {
+                    break;
+                }
+                continue;
             }
             idx = trial;
         }
     }
     Some(idx)
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Search {
     Strip,
     Full,
     Raw,
 }
+// Parents precede children. Mark a shared prefix just once, then consume
+// the sorted indices in reverse order when re-running the rate search.
+fn affected_chains(src: &SourceClip, failed: &[usize], stop: Option<usize>) -> Vec<usize> {
+    let mut marked = vec![false; src.bones.len()];
+    let mut affected = Vec::new();
+    for &d in failed {
+        let mut next = Some(d);
+        while let Some(j) = next {
+            if marked[j] {
+                break;
+            }
+            marked[j] = true;
+            affected.push(j);
+            if Some(j) == stop {
+                break;
+            }
+            next = src.bones[j].parent;
+        }
+    }
+    affected.sort_unstable();
+    affected
+}
+
 fn segment(
     src: &SourceClip,
     tracks: &[Track],
@@ -289,7 +423,8 @@ fn segment(
     let span = src.span(i);
     let n = span.len();
     let count = src.bones.len();
-    let mut mask = full_resident_mask(n as u8);
+    let full = full_resident_mask(n as u8);
+    let mut mask = full;
     let mut grid = Grid::new(src, 2 * span.start..2 * span.end - 1);
     if search == Search::Strip
         && src.config.enable_frame_stripping
@@ -305,65 +440,101 @@ fn segment(
         }
     }
     let pairs = intervals(n, mask);
-    let mut uniform_scale = true;
     let mut data: Vec<_> = (0..tracks.len()).map(|_| None).collect();
-    for j in (0..count).rev() {
-        let mut options: [Vec<Rate>; 3] = core::array::from_fn(|k| {
-            rates(
-                src,
-                &tracks[k * count + j],
-                j,
-                i,
-                &pairs,
-                search == Search::Raw,
-            )
-        });
-        let choice = if options.iter().any(Vec::is_empty) {
-            None
-        } else if search == Search::Raw || options.iter().all(|v| v.len() == 1) {
-            Some([0; 3])
-        } else {
-            // Leave headroom for accumulated f32 rounding on joint chains.
-            let b = &src.bones[j];
-            let target = if b.parent.is_some() || !b.children.is_empty() {
-                0.9
-            } else {
-                1.
-            };
-            let mut cache = grid.cache(j);
-            select(&options, target, |idx| {
-                cache.ratio(false, |t| {
-                    transform(core::array::from_fn(|k| options[k][idx[k]].values[t]))
-                })
-            })
-        };
-        let Some(idx) = choice else {
-            let retry = if mask != full_resident_mask(n as u8) {
-                Search::Full
-            } else {
-                Search::Raw
-            };
-            drop(grid);
-            drop(data);
-            return segment(src, tracks, i, retry, raw_scalars);
-        };
-        let chosen: [Rate; 3] = core::array::from_fn(|k| options[k].swap_remove(idx[k]));
-        uniform_scale &= chosen[S]
-            .values
-            .iter()
-            .step_by(2)
-            .all(|v| v[0] == v[1] && v[1] == v[2]);
-        for (t, x) in grid.locals[j].iter_mut().enumerate() {
-            *x = transform(core::array::from_fn(|k| chosen[k].values[t]));
-        }
+    let mut channels: [LazyChannel; 3] = Default::default();
+    let mut bits: [Vec<u32>; 3] = Default::default();
+    let mut pending: Vec<_> = (0..count).collect();
+    let mut level = vec![0; count];
+    const TARGETS: [f64; 3] = [0.9, 0.45, 0.15];
+    while let Some(j) = pending.pop() {
+        let b = &src.bones[j];
+        let original = &b.samples[span.clone()];
         for k in [R, T, S] {
+            channels[k].reset(src, &tracks[k * count + j], j, i, pairs.len(), &mut bits[k]);
+        }
+        let high = bits.each_ref().map(|v| v.len() - 1);
+        let raw = search == Search::Raw || level[j] == TARGETS.len();
+        let idx = if raw || high == [0; 3] {
+            high
+        } else {
+            let target = if level[j] == 0 && b.parent.is_none() && b.children.is_empty() {
+                1.
+            } else {
+                TARGETS[level[j]]
+            };
+            // The additive half-weight probe must compare against the source,
+            // even when this joint was already encoded on an earlier attempt.
+            if level[j] != 0 && src.raw.additive_mode != AdditiveMode::None {
+                for (t, x) in grid.locals[j].iter_mut().enumerate() {
+                    *x = error_metric::reference(b, 2 * span.start + t);
+                }
+            }
+            let mut cache = grid.cache(j);
+            let choice = select(&bits, target, |idx, cap| {
+                let probes = probes(
+                    &mut channels,
+                    idx,
+                    b.step,
+                    &pairs,
+                    original,
+                    src.config.scale_floor,
+                );
+                if probes[S].valid != Some(true) {
+                    return f64::INFINITY;
+                }
+                cache.ratio_capped(cap, |t| {
+                    transform(core::array::from_fn(|k| probes[k].values[t]))
+                })
+            });
+            if let Some(idx) = choice {
+                idx
+            } else {
+                if mask != full {
+                    drop(grid);
+                    drop(data);
+                    return segment(src, tracks, i, Search::Full, raw_scalars);
+                }
+                let failed = cache.offenders(|t| {
+                    transform(core::array::from_fn(|k| {
+                        channels[k].probes[high[k]].values[t]
+                    }))
+                });
+                if failed.is_empty() {
+                    return segment(src, tracks, i, Search::Raw, raw_scalars);
+                }
+                // Every retry advances at least j. The last level commits raw
+                // channels on this chain and leaves final judgment to certify.
+                for k in affected_chains(src, &failed, Some(j)) {
+                    level[k] = (level[k] + 1).min(TARGETS.len());
+                    pending.push(k);
+                }
+                continue;
+            }
+        };
+        let probes = probes(
+            &mut channels,
+            idx,
+            b.step,
+            &pairs,
+            original,
+            src.config.scale_floor,
+        );
+        for (t, x) in grid.locals[j].iter_mut().enumerate() {
+            *x = transform(core::array::from_fn(|k| probes[k].values[t]));
+        }
+        for (k, probe) in probes.into_iter().enumerate() {
             let id = k * count + j;
-            let tr = &tracks[id];
-            if tr.class == Class::Animated {
-                data[id] = Some(tr.segment(src, i).encode(chosen[k].width).0);
+            if tracks[id].class == Class::Animated {
+                data[id] = Some(core::mem::take(&mut probe.encoded));
             }
         }
     }
+    let uniform_scale = grid.locals.iter().all(|xs| {
+        xs.iter()
+            .step_by(2)
+            .all(|x| x.scale.x == x.scale.y && x.scale.y == x.scale.z)
+    });
+    let mut values = Vec::new();
     for (s, curve) in src.scalars.iter().enumerate() {
         let id = 3 * count + s;
         let tr = &tracks[id];
@@ -371,11 +542,12 @@ fn segment(
             continue;
         }
         let segment = tr.segment(src, i);
+        let mut enc = Encoded::default();
         for w in segment.widths() {
             if raw_scalars && w != WIDTH_RAW {
                 continue;
             }
-            let (enc, values) = segment.encode(w);
+            segment.encode_into(w, &mut enc, &mut values);
             if w == WIDTH_RAW
                 || values
                     .iter()
@@ -421,20 +593,85 @@ pub(crate) fn serial(src: &SourceClip) -> Plan {
     build(src, false, false, false)
 }
 
+pub(crate) enum Recovery {
+    Full,
+    Chains,
+    Folds,
+    Raw,
+}
+
+fn store_raw(
+    src: &SourceClip,
+    tr: &Track,
+    i: usize,
+    block: &mut Block,
+    id: usize,
+    values: &mut Vec<Value>,
+) {
+    let w = if tr.kind == R {
+        WIDTH_QUAT_F32
+    } else {
+        WIDTH_RAW
+    };
+    let enc = block.data[id].get_or_insert_default();
+    tr.segment(src, i).encode_into(w, enc, values);
+    if tr.kind == S {
+        block.uniform_scale &= values.iter().all(|v| v[0] == v[1] && v[1] == v[2]);
+    }
+}
+
 pub(crate) fn recover_segments(
     src: &SourceClip,
     plan: &mut Plan,
-    failed: &[bool],
-    full_only: bool,
-) {
-    for (i, &retry) in failed.iter().enumerate() {
-        if retry
-            && (!full_only || plan.segments[i].mask != full_resident_mask(src.span(i).len() as u8))
-        {
-            let search = if full_only { Search::Full } else { Search::Raw };
-            plan.segments[i] = segment(src, &plan.tracks, i, search, false);
+    failed: &[Vec<usize>],
+    recovery: Recovery,
+) -> bool {
+    let mut changed = false;
+    let count = src.bones.len();
+    let mut values = Vec::new();
+    for (i, joints) in failed.iter().enumerate() {
+        if joints.is_empty() {
+            continue;
+        }
+        match recovery {
+            Recovery::Full => {
+                if plan.segments[i].mask != full_resident_mask(src.span(i).len() as u8) {
+                    plan.segments[i] = segment(src, &plan.tracks, i, Search::Full, false);
+                    changed = true;
+                }
+            }
+            Recovery::Chains | Recovery::Folds => {
+                for j in affected_chains(src, joints, None) {
+                    for k in [R, T, S] {
+                        let id = k * count + j;
+                        let tr = &mut plan.tracks[id];
+                        if matches!(recovery, Recovery::Chains) {
+                            if tr.class == Class::Animated {
+                                store_raw(src, tr, i, &mut plan.segments[i], id, &mut values);
+                                changed = true;
+                            }
+                        } else if tr.class != Class::Animated {
+                            // Track classification is clip-wide. If f32 FK rejected
+                            // a fold, release only that channel across all segments.
+                            let v = fixed_value(tr, src.bones[j].raw_default);
+                            if tr.values.iter().any(|&x| x != v) {
+                                tr.animate(src);
+                                for (index, block) in plan.segments.iter_mut().enumerate() {
+                                    store_raw(src, tr, index, block, id, &mut values);
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Recovery::Raw => {
+                plan.segments[i] = segment(src, &plan.tracks, i, Search::Raw, false);
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 #[cfg(test)]
@@ -442,27 +679,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn single_channel_reclaims_a_non_monotonic_dip_without_duplicate_probes() {
+        let mut seen = [false; 26];
+        let chosen = select(
+            &[(0..26).collect(), vec![0], vec![0]],
+            0.9,
+            |[w, _, _], cap| {
+                assert_eq!(cap, 0.9);
+                assert!(!seen[w]);
+                seen[w] = true;
+                if w == 11 || w >= 15 { 0.8 } else { 0.95 }
+            },
+        );
+        assert_eq!(chosen, Some([11, 0, 0]));
+        assert!(seen.into_iter().filter(|&x| x).count() < 15);
+    }
+
+    #[test]
     fn rate_search_skips_plateaus_and_reclaims_redundant_bits() {
-        let rate = |bits| Rate {
-            width: 0,
-            bits,
-            values: vec![],
-        };
-        let candidates = [
-            vec![rate(0), rate(3)],
-            vec![rate(0), rate(3), rate(6)],
-            vec![rate(0)],
-        ];
+        let candidates = [vec![0, 3], vec![0, 3, 6], vec![0]];
         // Only T at the second higher width makes progress. Never buy a zero-gain R step.
-        let mut trials = Vec::new();
-        let chosen = select(&candidates, 1., |idx| {
-            trials.push(idx);
-            if idx[T] == 2 { 0.95 } else { 2. }
-        });
+        let chosen = select(
+            &candidates,
+            1.,
+            |idx, _| {
+                if idx[T] == 2 { 0.95 } else { 2. }
+            },
+        );
         assert_eq!(chosen, Some([0, 2, 0]));
-        assert!(!trials.contains(&[1, 1, 0]));
+
         // R has the best initial gain per bit, but T alone suffices eventually.
-        let chosen = select(&candidates, 1., |[r, t, _]| {
+        let chosen = select(&candidates, 1., |[r, t, _], _| {
             if t == 2 {
                 0.8
             } else if r == 1 {

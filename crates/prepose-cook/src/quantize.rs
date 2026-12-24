@@ -205,6 +205,7 @@ fn quant(x: f64, w: u8) -> u32 {
     (x.clamp(0., 1.) * ((1u32 << w) - 1) as f64).round_ties_even() as u32
 }
 
+#[derive(Default)]
 pub(crate) struct Encoded {
     pub fmt: u8,
     pub bits: u32,
@@ -226,7 +227,11 @@ impl Segment<'_> {
         widths(self.multi, self.track.kind == R)
             .filter(|&w| !self.track.raw_only || w >= WIDTH_QUAT_F32)
     }
-    pub fn encode(&self, w: u8) -> (Encoded, Vec<Value>) {
+    pub fn bits(&self, w: u8) -> u32 {
+        format::format_byte_bits(w, self.track.kind == R, self.track.k as u32, self.multi).unwrap()
+    }
+    /// Reuse the losing probes' storage across all joints in a segment.
+    pub fn encode_into(&self, w: u8, out: &mut Encoded, decoded: &mut Vec<Value>) {
         let k = self.track.k;
         let rotation = self.track.kind == R;
         let fmt = format::encode_format_byte(
@@ -237,14 +242,18 @@ impl Segment<'_> {
                 self.axis as u8
             },
         );
-        let bits = format::format_byte_bits(fmt, rotation, k as u32, self.multi).unwrap();
+        out.fmt = fmt;
+        out.bits = self.bits(w);
         let slot = match w {
             0 => self.constants,
             1..=WIDTH_MAX_QUANT => self.slots,
             _ => [0; 6],
         };
-        let mut codes = Vec::with_capacity(self.samples.len());
-        let mut decoded = Vec::with_capacity(self.samples.len());
+        out.slot = slot;
+        out.codes.clear();
+        out.codes.reserve(self.samples.len());
+        decoded.clear();
+        decoded.reserve(self.samples.len());
         for (f, &sample) in self.samples.iter().enumerate() {
             let mut code = [0; 4];
             let mut result = [0.; 4];
@@ -293,18 +302,9 @@ impl Segment<'_> {
                     result = [result[0], result[0], result[0], 0.];
                 }
             }
-            codes.push(code);
+            out.codes.push(code);
             decoded.push(result);
         }
-        (
-            Encoded {
-                fmt,
-                bits,
-                slot,
-                codes,
-            },
-            decoded,
-        )
     }
 }
 
@@ -322,7 +322,10 @@ mod tests {
         let q = [-0.99999994, 0., 0., 0.];
         let mut tr = Track::new(R, 3, vec![q]);
         tr.animate(&src);
-        let (encoded, decoded) = tr.segment(&src, 0).encode(WIDTH_QUAT_F32);
+        let mut encoded = Encoded::default();
+        let mut decoded = Vec::new();
+        tr.segment(&src, 0)
+            .encode_into(WIDTH_QUAT_F32, &mut encoded, &mut decoded);
         assert_eq!(encoded.codes[0], q.map(f32::to_bits));
         assert_eq!(decoded[0], [-1., 0., 0., 0.]);
     }

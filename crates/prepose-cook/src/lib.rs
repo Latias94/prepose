@@ -66,30 +66,31 @@ pub fn cook(skeleton: &RawSkeleton, clip: &RawClip, config: &CookConfig) -> Resu
 }
 
 fn encode(source: &SourceClip) -> Result<CookReport> {
+    use optimize::Recovery;
     let mut plan = optimize::optimize(source);
-    let (report, mut failed, scalar_failure) = verify::certify(source, pack::pack(source, &plan)?)?;
+    let (report, mut failed, mut scalar_failure) =
+        verify::certify(source, pack::pack(source, &plan)?)?;
     if report.precision_outcome == PrecisionOutcome::Certified || source.closing.is_some() {
         return Ok(report);
     }
     // A shared or wrapped midpoint can exceed the budget even when the two
     // independent segment searches succeeded. Retry only the affected spans.
     drop(report);
-    if failed.iter().enumerate().any(|(i, &retry)| {
-        retry && plan.segments[i].mask.count_ones() as usize != source.span(i).len()
-    }) {
-        optimize::recover_segments(source, &mut plan, &failed, true);
-        let (repaired, remaining, _) = verify::certify(source, pack::pack(source, &plan)?)?;
+    for recovery in [
+        Recovery::Full,
+        Recovery::Chains,
+        Recovery::Folds,
+        Recovery::Raw,
+    ] {
+        if !optimize::recover_segments(source, &mut plan, &failed, recovery) {
+            continue;
+        }
+        let (repaired, remaining, scalar) = verify::certify(source, pack::pack(source, &plan)?)?;
         if repaired.precision_outcome == PrecisionOutcome::Certified {
             return Ok(repaired);
         }
         failed = remaining;
-    }
-    if failed.contains(&false) {
-        optimize::recover_segments(source, &mut plan, &failed, false);
-        let (repaired, _, _) = verify::certify(source, pack::pack(source, &plan)?)?;
-        if repaired.precision_outcome == PrecisionOutcome::Certified {
-            return Ok(repaired);
-        }
+        scalar_failure |= scalar;
     }
     // Release global folds too. Never loop if wire sanitization is itself lossy.
     drop(plan);
@@ -227,6 +228,149 @@ mod tests {
         let serial = pack::pack(&src, &optimize::serial(&src)).unwrap();
         assert_eq!(serial, report.bytes);
         assert_eq!(report.bytes, cook(&sk, &clip, &cfg).unwrap().bytes);
+    }
+    #[test]
+    fn agile_layered_jitter_keeps_cosmetic_branches_compressed() {
+        let (mut sk, mut clip) = rig(65);
+        clip.default_pose_source = DefaultPoseSource::SkeletonBindPose;
+        let mut config = CookConfig::default();
+        let mut state = 0x51c1_10b4_u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 8388608. - 1.
+        };
+        for (j, track) in clip.joints.iter_mut().enumerate() {
+            sk.parents[j] = match j {
+                0 => NO_PARENT,
+                5 | 9 => 0,
+                13 | 17 => 3,
+                21.. if j % 6 == 0 => 4,
+                _ => (j - 1) as u16,
+            };
+            let rest = match j {
+                0 => Vec3::Y * 0.81,
+                1..=4 => Vec3::Y * 0.16,
+                5..=12 => -Vec3::Y * 0.28,
+                13..=20 => Vec3::X * 0.22,
+                _ => Vec3::new(0.025, -0.05, -0.03),
+            };
+            sk.rest_pose[j].translation = rest;
+            if matches!(j, 0 | 7 | 8 | 11 | 12) {
+                config
+                    .per_bone_precision
+                    .push((j as u16, BonePrecisionPreset::PrecisionContact));
+            } else if j >= 21 {
+                config
+                    .per_bone_precision
+                    .push((j as u16, BonePrecisionPreset::Cosmetic));
+            }
+            let mut rotation = Vec::new();
+            let mut translation = Vec::new();
+            for f in 0..180 {
+                let phase = f as f32 * core::f32::consts::TAU / 19.;
+                let turn = core::f32::consts::PI * ((f % 60) as f32 / 6.).min(1.);
+                let mut offset = rest;
+                let q = if j == 0 {
+                    offset.x = 0.48 * (0.35 * phase).sin();
+                    offset.z = 0.28 * turn.cos();
+                    Quat::from_rotation_y(turn)
+                } else {
+                    let amplitude = if j >= 21 { 0.11 } else { 0.55 };
+                    Quat::from_rotation_x(amplitude * (phase - 0.41 * j as f32).sin())
+                };
+                let jitter = math::quat_mul(
+                    Quat::from_rotation_x(0.004 * noise()),
+                    Quat::from_rotation_y(0.003 * noise()),
+                );
+                rotation.push(math::quat_mul(q, jitter));
+                translation.push(offset + Vec3::Z * (0.00023 * noise()));
+            }
+            track.rotation = Some(Uniform(rotation));
+            track.translation = Some(Uniform(translation));
+        }
+        let run = || certified(&sk, &clip, &config);
+        #[cfg(feature = "rayon")]
+        let report = {
+            let pool = |n| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .unwrap()
+            };
+            let serial = pool(1).install(run);
+            let parallel = pool(4).install(run);
+            assert!(serial.bytes == parallel.bytes);
+            assert_eq!(
+                serial.max_normalized_error_ratio,
+                parallel.max_normalized_error_ratio
+            );
+            parallel
+        };
+        #[cfg(not(feature = "rayon"))]
+        let report = run();
+        assert!(report.max_normalized_error_ratio <= 1.);
+        assert!(
+            report.compression_ratio >= 4.,
+            "{} bytes",
+            report.total_bytes
+        );
+    }
+
+    #[test]
+    fn folded_parent_offset_tightens_only_the_failing_child() {
+        let (mut sk, mut clip) = rig(3);
+        sk.parents[2] = 0;
+        // At one bit the child rounds 8 um down to zero. Together with the
+        // folded 9 um parent offset that exceeds its 10 um contact budget.
+        clip.joints[0].translation = Some(Uniform(vec![Vec3::X * 9e-6]));
+        clip.joints[0].rotation = Some(Uniform(vec![Quat::IDENTITY, Quat::from_rotation_x(0.3)]));
+        clip.joints[1].translation =
+            Some(Uniform(vec![Vec3::ZERO, Vec3::X * 8e-6, Vec3::X * 32e-6]));
+        clip.joints[2].translation = Some(Uniform(vec![Vec3::ZERO, Vec3::Y, Vec3::ZERO]));
+        let cfg = CookConfig {
+            per_bone_precision: vec![(1, BonePrecisionPreset::PrecisionContact)],
+            ..Default::default()
+        };
+        let src = preprocess::prepare(&sk, &clip, &cfg).unwrap();
+        let plan = optimize::optimize(&src);
+        assert_eq!(plan.tracks[3].class, format::SubTrackClass::Default);
+        let data = &plan.segments[0].data;
+        assert_eq!(data[4].as_ref().unwrap().bits, 6);
+        assert_eq!(data[5].as_ref().unwrap().bits, 3);
+        certified(&sk, &clip, &cfg);
+    }
+
+    #[test]
+    fn seam_repair_preserves_sibling_in_both_segments() {
+        let (mut sk, mut clip) = rig(3);
+        sk.parents[2] = 0;
+        clip.joints[0].translation = Some(Uniform(
+            (0..48).map(|i| Vec3::Y * (i as f32 * 0.01)).collect(),
+        ));
+        let turn = Quat::from_xyzw(-1., 0., 0., 0.);
+        clip.joints[1].rotation = Some(Uniform(
+            (0..48)
+                .map(|i| if i < 16 { Quat::IDENTITY } else { turn })
+                .collect(),
+        ));
+        clip.joints[2].rotation = Some(Uniform(
+            (0..48)
+                .map(|i| Quat::from_rotation_z(i as f32 * 0.035))
+                .collect(),
+        ));
+        let cfg = CookConfig::default();
+        let src = preprocess::prepare(&sk, &clip, &cfg).unwrap();
+        let plan = optimize::optimize(&src);
+        let (_, failed, _) = verify::certify(&src, pack::pack(&src, &plan).unwrap()).unwrap();
+        assert_eq!(failed, [vec![1], vec![1], vec![]]);
+        let bytes = certified(&sk, &clip, &cfg).bytes;
+        let dir = word(&bytes, 22);
+        for (i, segment) in plan.segments.iter().take(2).enumerate() {
+            let fmt = word(&bytes, dir + 8 * i + 3) * 4;
+            assert_eq!(bytes[fmt], format::WIDTH_QUAT_F32);
+            assert_eq!(bytes[fmt + 1], segment.data[2].as_ref().unwrap().fmt);
+            assert_eq!(bytes[fmt + 2], format::WIDTH_RAW);
+        }
     }
     #[test]
     fn cubic_preserves_authored_sign_and_time_scaled_tangents() {
@@ -574,7 +718,7 @@ mod tests {
         let src = preprocess::prepare(&sk, &clip, &cfg).unwrap();
         let initial = pack::pack(&src, &optimize::optimize(&src)).unwrap();
         let (report, failed, _) = verify::certify(&src, initial).unwrap();
-        assert_eq!(failed, [true, true, false]);
+        assert_eq!(failed, [vec![0], vec![0], vec![]]);
         assert!(report.max_bone_error_m > 0.05);
         let b = certified(&sk, &clip, &cfg).bytes;
         let dir = word(&b, 22);
@@ -677,7 +821,7 @@ mod tests {
             let src = preprocess::prepare(&sk, &clip, &cfg).unwrap();
             let bytes = pack::pack(&src, &optimize::optimize(&src)).unwrap();
             let (r, failed, _) = verify::certify(&src, bytes).unwrap();
-            assert_eq!(failed, [true]);
+            assert_eq!(failed, [vec![1]]);
             assert_eq!(r.max_bone_error_m, 1. / 2048.);
             let r = certified(&sk, &clip, &cfg);
             assert_eq!(r.max_bone_error_m, 0.);

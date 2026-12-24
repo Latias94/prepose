@@ -7,16 +7,50 @@ use prepose::format::tlv_tag;
 type Sphere = (Point, f64);
 
 /// Resolve the full packed clip before computing any inter-segment interval.
-/// Keep just one segment of probes plus the adjacent frame in memory.
+/// Each worker retains one segment of probes plus the adjacent frame.
 pub(crate) fn fill_bounds(src: &SourceClip, bytes: &mut [u8]) -> Result<()> {
     let clip = verify::parse(src, bytes, false)?;
     let (offset, _) = clip
         .find_tlv(tlv_tag::BNDS)
         .ok_or(CookError::Verification)?;
+    let mut bounds = vec![[0.; 4]; src.segments()];
+    measure_bounds(src, &clip, &mut bounds)?;
+    for (dst, value) in bytes[4 * offset..]
+        .chunks_exact_mut(4)
+        .zip(bounds.into_iter().flatten())
+    {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn measure_bounds(
+    src: &SourceClip,
+    clip: &prepose::ClipView,
+    bounds: &mut [[f32; 4]],
+) -> Result<()> {
+    #[cfg(feature = "rayon")]
+    if bounds.len() > 1 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        let chunk = bounds.len().div_ceil(rayon::current_num_threads());
+        return bounds
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .try_for_each(|(i, out)| measure_chunk(src, clip, i * chunk, out));
+    }
+    measure_chunk(src, clip, 0, bounds)
+}
+
+fn measure_chunk(
+    src: &SourceClip,
+    clip: &prepose::ClipView,
+    first: usize,
+    bounds: &mut [[f32; 4]],
+) -> Result<()> {
     let mut runtime = verify::Runtime::new(src);
     let mut models = vec![Affine3A::IDENTITY; src.bones.len()];
     let mut probe = |time: SampleTime, out: &mut Vec<Sphere>| -> Result<()> {
-        runtime.sample(&clip, time)?;
+        runtime.sample(clip, time)?;
         runtime.models(src, &runtime.pose, &mut models)?;
         out.clear();
         for (b, &m) in src.bones.iter().zip(&models) {
@@ -27,16 +61,18 @@ pub(crate) fn fill_bounds(src: &SourceClip, bytes: &mut [u8]) -> Result<()> {
         }
         Ok(())
     };
-    let mut bounds = Vec::with_capacity(src.segments());
+
     let (mut left, mut mid, mut right) = (Vec::new(), Vec::new(), Vec::new());
-    probe(SampleTime::ZERO, &mut left)?;
+    probe(SampleTime::new(src.span(first).start as u32, 0), &mut left)?;
     let mut spheres = Vec::new();
-    for i in 0..src.segments() {
+    let mut source = Vec::with_capacity(src.bones.len());
+    for (i, bound) in bounds.iter_mut().enumerate() {
         spheres.clear();
-        for frame in src.span(i) {
+        for frame in src.span(first + i) {
             // Keep the original source shells even when a fold moves the entire clip.
-            let source = error_metric::fk(src, |j| src.bones[j].samples[frame]);
-            for (b, m) in src.bones.iter().zip(source) {
+            error_metric::forward(src, &mut source, |j| src.bones[j].samples[frame]);
+            for (b, map) in src.bones.iter().zip(&source) {
+                let m = map.shell;
                 let (p, r) = error_metric::extent(m, b.radius);
                 if !m.is_finite() || !r.is_finite() {
                     return Err(CookError::Overflow);
@@ -55,13 +91,7 @@ pub(crate) fn fill_bounds(src: &SourceClip, bytes: &mut [u8]) -> Result<()> {
             }
             core::mem::swap(&mut left, &mut right);
         }
-        bounds.push(enclose(&spheres)?);
-    }
-    for (dst, value) in bytes[4 * offset..]
-        .chunks_exact_mut(4)
-        .zip(bounds.into_iter().flatten())
-    {
-        dst.copy_from_slice(&value.to_le_bytes());
+        *bound = enclose(&spheres)?;
     }
     Ok(())
 }

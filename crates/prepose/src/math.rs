@@ -612,6 +612,87 @@ pub fn simd_quat_safe_norm<S: Simd>(
     (nx, ny, nz, nw)
 }
 
+// Decode keeps one quaternion per lane, in physical XYZW order.
+pub(crate) type WideQuat<S> = [<S as Simd>::F32s; 4];
+
+#[inline(always)]
+pub(crate) fn simd_reconstruct<S: Simd>(
+    s: S,
+    [a, b, c]: [S::F32s; 3],
+    axes: S::U32s,
+) -> WideQuat<S> {
+    let zero = s.splat_f32(0.0);
+    let one = s.splat_f32(1.0);
+    let r = s.sub(s.sub(s.sub(one, s.mul(a, a)), s.mul(b, b)), s.mul(c, c));
+    let d = s.sqrt(s.select(s.cmp_gt(r, zero), r, zero));
+    let is = |i| s.cmp_eq_u32(axes, s.splat_u32(i));
+    let x = s.select(is(1), d, a);
+    let y = s.select(is(1), a, s.select(is(2), d, b));
+    let z = s.select(is(0), c, s.select(is(3), d, b));
+    let w = s.select(is(0), d, c);
+    // The residual completes a unit quaternion or clamps to zero when the
+    // kept components already have length >= 1. Only overflow needs rescaling.
+    let sq = simd_quat_dot(s, x, y, z, w, x, y, z, w);
+    if s.any_true(s.mask_not(simd_is_finite(s, sq))) {
+        let (x, y, z, w) = simd_quat_safe_norm(s, x, y, z, w, zero, zero, zero, one);
+        return [x, y, z, w];
+    }
+    let len = s.sqrt(sq);
+    [x, y, z, w].map(|v| s.canonicalize_zero(s.div(v, len)))
+}
+
+#[inline(always)]
+pub(crate) fn simd_decode_nlerp<S: Simd, const VELOCITY: bool>(
+    s: S,
+    a: WideQuat<S>,
+    b: WideQuat<S>,
+    alpha: f32,
+    dt: f32,
+    omega: &mut [Vec3; 8],
+) -> WideQuat<S> {
+    let [x, y, z, w] = a;
+    let dot = simd_quat_dot(s, x, y, z, w, b[0], b[1], b[2], b[3]);
+    let flip = s.cmp_lt(dot, s.splat_f32(0.0));
+    let b = b.map(|v| s.neg_if(flip, v));
+    // Quaternion interpolation always evaluates both products, even for equal endpoints.
+    let h: WideQuat<S> = core::array::from_fn(|i| {
+        s.add(
+            s.mul(s.splat_f32(1.0 - alpha), a[i]),
+            s.mul(s.splat_f32(alpha), b[i]),
+        )
+    });
+    let [hx, hy, hz, hw] = h;
+    // Both endpoints have already passed safe normalization. Hemisphere
+    // alignment bounds the squared length of their convex combination below
+    // by 1/2 (up to rounding), so the rescale and fallback cases cannot occur.
+    let sq = simd_quat_dot(s, hx, hy, hz, hw, hx, hy, hz, hw);
+    let len = s.sqrt(sq);
+    if VELOCITY {
+        let (px, py, pz, _) = simd_quat_mul(
+            s,
+            s.sub(b[0], x),
+            s.sub(b[1], y),
+            s.sub(b[2], z),
+            s.sub(b[3], w),
+            s.neg(hx),
+            s.neg(hy),
+            s.neg(hz),
+            hw,
+        );
+        let [px, py, pz, sq] = [px, py, pz, sq].map(|v| {
+            let mut lanes = [0.0; 8];
+            s.store_f32s(v, &mut lanes);
+            lanes
+        });
+        for i in 0..S::LANES {
+            let denom = f64::from(dt) * f64::from(sq[i]);
+            let angular = |v| canonicalize_zero_f32(((2.0 * f64::from(v)) / denom) as f32);
+            omega[i] = Vec3::new(angular(px[i]), angular(py[i]), angular(pz[i]));
+        }
+    }
+    h.map(|v| s.canonicalize_zero(s.div(v, len)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

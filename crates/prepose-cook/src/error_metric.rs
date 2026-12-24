@@ -149,8 +149,8 @@ pub(crate) fn reference(b: &preprocess::Bone, t: usize) -> Transform {
 // attached), while child orientation and scale compose against the parent's
 // rigid frame without inheriting parent shear.
 #[derive(Clone, Copy)]
-struct Maps {
-    shell: Affine,
+pub(crate) struct Maps {
+    pub shell: Affine,
     child: Affine,
     local_scale: [f64; 3],
 }
@@ -196,25 +196,36 @@ fn compose(parent: Maps, x: Transform, mode: ScaleInheritance) -> Maps {
         local_scale,
     }
 }
-fn forward(src: &SourceClip, mut sample: impl FnMut(usize) -> Transform) -> Vec<Maps> {
-    let mut world: Vec<Maps> = Vec::with_capacity(src.bones.len());
+pub(crate) fn forward(
+    src: &SourceClip,
+    world: &mut Vec<Maps>,
+    mut sample: impl FnMut(usize) -> Transform,
+) {
+    world.clear();
+    append_frame(src, world, &mut sample);
+}
+fn append_frame(
+    src: &SourceClip,
+    world: &mut Vec<Maps>,
+    mut sample: impl FnMut(usize) -> Transform,
+) {
+    let base = world.len();
     for (j, b) in src.bones.iter().enumerate() {
-        let parent = b.parent.map_or(Maps::IDENTITY, |p| world[p]);
+        let parent = b.parent.map_or(Maps::IDENTITY, |p| world[base + p]);
         world.push(compose(parent, sample(j), src.config.scale_inheritance));
     }
-    world
 }
 pub(crate) fn fk(src: &SourceClip, sample: impl FnMut(usize) -> Transform) -> Vec<Affine> {
-    forward(src, sample).into_iter().map(|x| x.shell).collect()
+    let mut world = Vec::with_capacity(src.bones.len());
+    forward(src, &mut world, sample);
+    world.into_iter().map(|x| x.shell).collect()
 }
 pub(crate) fn error(a: Affine, b: Affine, r: f64) -> f64 {
-    if !a.is_finite() || !b.is_finite() {
-        return f64::INFINITY;
-    }
     let d = a.translation - b.translation;
     let diff = core::array::from_fn(|i| a.columns[i] - b.columns[i]);
     // For every |p| <= r, |d + E p| <= |d| + r sqrt(||E^T E||_inf).
-    d.norm() + r * spectral_bound(diff)
+    let e = d.norm() + r * spectral_bound(diff);
+    if e.is_finite() { e } else { f64::INFINITY }
 }
 
 pub(crate) fn additive_error(src: &SourceClip, a: Quat, b: Quat, r: f64) -> f64 {
@@ -277,7 +288,8 @@ pub(crate) fn intervals(n: usize, mask: u32) -> Vec<(usize, usize, f32)> {
 /// Reference ancestors stay immutable throughout a leaves-to-root search.
 pub(crate) struct Grid<'a> {
     src: &'a SourceClip<'a>,
-    world: Vec<Vec<Maps>>,
+    world: Vec<Maps>,
+    scratch: Vec<Maps>,
     pub locals: Vec<Vec<Transform>>,
 }
 impl<'a> Grid<'a> {
@@ -287,12 +299,18 @@ impl<'a> Grid<'a> {
             .iter()
             .map(|b| times.clone().map(|t| reference(b, t)).collect())
             .collect();
-        let world = (0..times.len())
-            .map(|t| forward(src, |j| locals[j][t]))
-            .collect();
-        Self { src, world, locals }
+        let mut world = Vec::with_capacity(times.len() * src.bones.len());
+        for (t, _) in times.enumerate() {
+            append_frame(src, &mut world, |j| locals[j][t]);
+        }
+        Self {
+            src,
+            world,
+            locals,
+            scratch: Vec::new(),
+        }
     }
-    pub fn strip_ok(&self, first: usize, mask: u32, n: usize) -> bool {
+    pub fn strip_ok(&mut self, first: usize, mask: u32, n: usize) -> bool {
         intervals(n, mask)
             .into_iter()
             .enumerate()
@@ -301,7 +319,7 @@ impl<'a> Grid<'a> {
                     return true;
                 }
                 let mut valid = true;
-                let worlds = forward(self.src, |j| {
+                forward(self.src, &mut self.scratch, |j| {
                     let b = &self.src.bones[j];
                     let x = blend(b.samples[first + l], b.samples[first + r], a, b.step);
                     let original = self.locals[j][t];
@@ -314,8 +332,11 @@ impl<'a> Grid<'a> {
                 });
                 valid
                     && self.src.bones.iter().enumerate().all(|(j, b)| {
-                        error(self.world[t][j].shell, worlds[j].shell, b.shell)
-                            <= self.src.config.strip_tolerance_factor as f64 * b.tolerance
+                        error(
+                            self.world[t * self.src.bones.len() + j].shell,
+                            self.scratch[j].shell,
+                            b.shell,
+                        ) <= self.src.config.strip_tolerance_factor as f64 * b.tolerance
                     })
             })
     }
@@ -327,87 +348,103 @@ impl<'a> Grid<'a> {
             nodes.extend(self.src.bones[b].children.iter().map(|&c| (c, i)));
             i += 1;
         }
-        let mode = self.src.config.scale_inheritance;
-        let mut relative = Vec::with_capacity(if mode == ScaleInheritance::FullAffine {
-            nodes.len() * self.world.len()
-        } else {
-            0
-        });
-        if mode == ScaleInheritance::FullAffine {
-            for (t, _) in self.world.iter().enumerate() {
-                let base = relative.len();
-                relative.push(Maps::IDENTITY);
-                for &(d, p) in &nodes[1..] {
-                    relative.push(compose(relative[base + p], self.locals[d][t], mode));
-                }
-            }
-        }
         Cache {
-            src: self.src,
-            world: &self.world,
-            locals: &self.locals,
-            sub_maps: if mode == ScaleInheritance::IgnoreParentScale {
+            grid: self,
+            sub_maps: if self.src.config.scale_inheritance == ScaleInheritance::IgnoreParentScale {
                 vec![Maps::IDENTITY; nodes.len()]
             } else {
                 Vec::new()
             },
             nodes,
-            relative,
+            relative: Vec::new(),
         }
     }
 }
 pub(crate) struct Cache<'a> {
-    src: &'a SourceClip<'a>,
-    world: &'a [Vec<Maps>],
-    locals: &'a [Vec<Transform>],
+    grid: &'a Grid<'a>,
     nodes: Vec<(usize, usize)>,
-    relative: Vec<Maps>,
+    relative: Vec<Affine>,
     sub_maps: Vec<Maps>,
 }
 impl Cache<'_> {
-    pub fn ratio(&mut self, early_exit: bool, mut local: impl FnMut(usize) -> Transform) -> f64 {
+    /// Above the cap only the fact that the probe failed is meaningful.
+    pub fn ratio_capped(&mut self, cap: f64, local: impl FnMut(usize) -> Transform) -> f64 {
+        self.measure(cap, local, |_| {})
+    }
+    pub fn offenders(&mut self, local: impl FnMut(usize) -> Transform) -> Vec<usize> {
+        let mut failed = Vec::new();
+        self.measure(f64::INFINITY, local, |j| failed.push(j));
+        failed.sort_unstable();
+        failed.dedup();
+        failed
+    }
+    fn measure(
+        &mut self,
+        cap: f64,
+        mut local: impl FnMut(usize) -> Transform,
+        mut fail: impl FnMut(usize),
+    ) -> f64 {
         let mut rho = 0_f64;
-        let b = &self.src.bones[self.nodes[0].0];
-        let mode = self.src.config.scale_inheritance;
-        let sub_maps = &mut self.sub_maps;
-        for (t, world) in self.world.iter().enumerate() {
+        let src = self.grid.src;
+        let root = self.nodes[0].0;
+        let b = &src.bones[root];
+        let mode = src.config.scale_inheritance;
+        let stride = self.nodes.len() - 1;
+        for (t, world) in self.grid.world.chunks_exact(src.bones.len()).enumerate() {
             let parent = b.parent.map_or(Maps::IDENTITY, |p| world[p]);
             let x = local(t);
-            rho = rho.max(
-                additive_error(
-                    self.src,
-                    self.locals[self.nodes[0].0][t].rotation,
-                    x.rotation,
-                    b.shell,
-                ) / b.tolerance,
-            );
             let candidate = compose(parent, x, mode);
-            if mode == ScaleInheritance::FullAffine {
-                for (idx, &(j, _)) in self.nodes.iter().enumerate() {
-                    let joint = &self.src.bones[j];
-                    let model = if idx == 0 {
-                        candidate.shell
-                    } else {
-                        candidate
-                            .child
-                            .concat(self.relative[t * self.nodes.len() + idx].shell)
-                    };
-                    rho = rho.max(error(world[j].shell, model, joint.shell) / joint.tolerance);
-                }
-            } else {
-                sub_maps[0] = candidate;
-                for (idx, &(j, p)) in self.nodes.iter().enumerate() {
-                    if idx > 0 {
-                        sub_maps[idx] = compose(sub_maps[p], self.locals[j][t], mode);
-                    }
-                    let joint = &self.src.bones[j];
-                    rho = rho.max(
-                        error(world[j].shell, sub_maps[idx].shell, joint.shell) / joint.tolerance,
-                    );
-                }
+            let own = error(world[root].shell, candidate.shell, b.shell).max(additive_error(
+                src,
+                self.grid.locals[root][t].rotation,
+                x.rotation,
+                b.shell,
+            )) / b.tolerance;
+            if own > cap {
+                return own;
             }
-            if early_exit && rho > 1. {
-                return rho;
+            if own > 1. {
+                fail(root);
+            }
+            rho = rho.max(own);
+            if stride == 0 {
+                continue;
+            }
+            let base = t * stride;
+            if mode == ScaleInheritance::IgnoreParentScale {
+                self.sub_maps[0] = candidate;
+            }
+            for (idx, &(j, p)) in self.nodes[1..].iter().enumerate() {
+                let joint = &src.bones[j];
+                let model = if mode == ScaleInheritance::FullAffine {
+                    // Probes visit a prefix of the grid. Extend that prefix only after
+                    // the joint itself passed, especially for whole-clip folding.
+                    if self.relative.len() == base + idx {
+                        if self.relative.is_empty() {
+                            self.relative
+                                .reserve(stride * self.grid.locals[root].len().min(63));
+                        }
+                        let mut parent = Maps::IDENTITY;
+                        if p != 0 {
+                            parent.child = self.relative[base + p - 1];
+                        }
+                        self.relative
+                            .push(compose(parent, self.grid.locals[j][t], mode).shell);
+                    }
+                    candidate.child.concat(self.relative[base + idx])
+                } else {
+                    self.sub_maps[idx + 1] =
+                        compose(self.sub_maps[p], self.grid.locals[j][t], mode);
+                    self.sub_maps[idx + 1].shell
+                };
+                let ratio = error(world[j].shell, model, joint.shell) / joint.tolerance;
+                if ratio > cap {
+                    return ratio;
+                }
+                if ratio > 1. {
+                    fail(j);
+                }
+                rho = rho.max(ratio);
             }
         }
         rho
@@ -421,10 +458,17 @@ pub(crate) fn scale_ok(v: Vec3, original: Vec3, min: f32) -> bool {
     v.abs().min_element() >= min && same_signs(v, original)
 }
 fn spectral_bound(columns: [Point; 3]) -> f64 {
-    let bound = columns
-        .map(|a| columns.map(|b| a.dot(b).abs()).into_iter().sum::<f64>())
-        .into_iter()
-        .fold(0., f64::max);
+    let [a, b, c] = columns;
+    let ab = a.dot(b).abs();
+    let ac = a.dot(c).abs();
+    let bc = b.dot(c).abs();
+    // Every non-finite matrix entry contaminates its column's squared
+    // length. Check these before max(), which can suppress a NaN.
+    let (aa, bb, cc) = (a.dot(a), b.dot(b), c.dot(c));
+    if !(aa.is_finite() && bb.is_finite() && cc.is_finite()) {
+        return f64::INFINITY;
+    }
+    let bound = (aa + ab + ac).max(ab + bb + bc).max(ac + bc + cc);
     math::sqrt_f64(bound)
 }
 pub(crate) fn extent(m: Affine, r: f64) -> (Point, f64) {
@@ -434,6 +478,15 @@ pub(crate) fn extent(m: Affine, r: f64) -> (Point, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nonfinite_columns_cannot_be_hidden_by_the_spectral_maximum() {
+        for column in 0..3 {
+            let mut model = Affine::IDENTITY;
+            model.columns[column].0[0] = f64::NAN;
+            assert_eq!(error(model, Affine::IDENTITY, 0.03), f64::INFINITY);
+        }
+    }
+
     #[test]
     fn shell_covers_negative_axis_when_positive_errors_cancel() {
         let mut m = Affine::IDENTITY;

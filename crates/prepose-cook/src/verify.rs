@@ -112,7 +112,7 @@ fn verify_root(src: &SourceClip, clip: &ClipView, root: &preprocess::Root) -> Re
     Ok(())
 }
 
-fn reference(src: &SourceClip, j: usize, t: usize) -> Transform {
+fn reference_local(src: &SourceClip, j: usize, t: usize) -> Transform {
     let b = &src.bones[j];
     if let Some(end) = &src.closing {
         if t == 2 * src.n {
@@ -160,7 +160,129 @@ pub(crate) fn parse<'a>(
     .map_err(|_| Verification)
 }
 
-pub(crate) fn certify(src: &SourceClip, bytes: Vec<u8>) -> Result<(CookReport, Vec<bool>, bool)> {
+#[derive(Default)]
+struct Stats {
+    ratio: f64,
+    scalar_error: f64,
+    scalar_failure: bool,
+    failed: Vec<(usize, usize)>,
+}
+
+fn measure(
+    src: &SourceClip,
+    clip: &ClipView,
+    times: core::ops::Range<usize>,
+    errors: &mut [f64],
+) -> Result<Stats> {
+    let n = src.bones.len();
+    let mut runtime = Runtime::new(src);
+    let mut reference_pose = LocalPose::identity(n, true);
+    let mut locals = vec![Transform::IDENTITY; n];
+    let mut rt_ref = vec![Affine3A::IDENTITY; n];
+    let mut rt_act = vec![Affine3A::IDENTITY; n];
+    let mut scalar_buf = vec![0.0_f32; src.scalars.len()];
+    let mut reference = Vec::with_capacity(n);
+    let mut actual = Vec::with_capacity(n);
+
+    let mut stats = Stats::default();
+    let mut errors = errors.iter_mut();
+    for t in times {
+        let frame = (t / 2) % src.n;
+        let fraction = if t % 2 != 0 { 32_768 } else { 0 };
+        let sample_time = SampleTime::new(frame as u32, fraction);
+        runtime.sample(clip, sample_time)?;
+        for (j, x) in locals.iter_mut().enumerate() {
+            *x = reference_local(src, j, t);
+        }
+        reference_pose
+            .as_mut()
+            .copy_from_transforms(&locals)
+            .map_err(|_| Verification)?;
+        runtime.models(src, &reference_pose, &mut rt_ref)?;
+        runtime.models(src, &runtime.pose, &mut rt_act)?;
+        if !src.scalars.is_empty() {
+            clip.sample_scalars(sample_time, &mut scalar_buf)
+                .map_err(|_| Verification)?;
+        }
+
+        error_metric::forward(src, &mut reference, |j| locals[j]);
+        let pose = runtime.pose.as_ref();
+        error_metric::forward(src, &mut actual, |j| pose.transform(j));
+        for (j, b) in src.bones.iter().enumerate() {
+            // Both paths map any non-finite matrix to infinite shell error.
+            let e = error_metric::error(reference[j].shell, actual[j].shell, b.shell)
+                .max(error_metric::error(
+                    rt_ref[j].into(),
+                    rt_act[j].into(),
+                    b.shell,
+                ))
+                .max(error_metric::additive_error(
+                    src,
+                    locals[j].rotation,
+                    pose.rotation(j),
+                    b.shell,
+                ));
+            let mut ok = e <= b.tolerance;
+            if t % 2 == 0 {
+                ok &=
+                    error_metric::scale_ok(pose.scale(j), locals[j].scale, src.config.scale_floor);
+            }
+            if !ok {
+                // At a seam either endpoint can be responsible for the error.
+                let left = frame >> src.shift;
+                let right = (t.div_ceil(2) % src.n) >> src.shift;
+                stats.failed.push((left, j));
+                if left != right {
+                    stats.failed.push((right, j));
+                }
+            }
+            *errors.next().unwrap() = e;
+            stats.ratio = stats.ratio.max(e / b.tolerance);
+        }
+        for (id, c) in src.scalars.iter().enumerate() {
+            let x = scalar_reference(src, id, t);
+            let e = (scalar_buf[id] as f64 - x as f64).abs();
+            stats.scalar_error = stats.scalar_error.max(e);
+            stats.scalar_failure |= e > c.tolerance;
+        }
+    }
+    Ok(stats)
+}
+
+fn measure_grid(
+    src: &SourceClip,
+    clip: &ClipView,
+    times: usize,
+    errors: &mut [f64],
+) -> Result<Stats> {
+    #[cfg(feature = "rayon")]
+    if errors.len() >= 2048 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        // Disjoint timestamp ranges preserve the exact serial error array,
+        // including the closing key and every inter-segment midpoint.
+        let chunk = times.div_ceil(rayon::current_num_threads()).max(16);
+        return errors
+            .par_chunks_mut(chunk * src.bones.len())
+            .enumerate()
+            .map(|(i, out)| {
+                let start = i * chunk;
+                measure(src, clip, start..times.min(start + chunk), out)
+            })
+            .try_reduce(Stats::default, |mut a, b| {
+                a.ratio = a.ratio.max(b.ratio);
+                a.scalar_error = a.scalar_error.max(b.scalar_error);
+                a.scalar_failure |= b.scalar_failure;
+                a.failed.extend(b.failed);
+                Ok(a)
+            });
+    }
+    measure(src, clip, 0..times, errors)
+}
+
+pub(crate) fn certify(
+    src: &SourceClip,
+    bytes: Vec<u8>,
+) -> Result<(CookReport, Vec<Vec<usize>>, bool)> {
     let clip = parse(src, &bytes, true)?;
     let h = clip.header();
     check(
@@ -182,80 +304,25 @@ pub(crate) fn certify(src: &SourceClip, bytes: Vec<u8>) -> Result<(CookReport, V
     if let Some(root) = &src.root {
         verify_root(src, &clip, root)?;
     }
-    let n = src.bones.len();
-    let mut runtime = Runtime::new(src);
-    let mut reference_pose = LocalPose::identity(n, true);
-    let mut locals = vec![Transform::IDENTITY; n];
-    let mut rt_ref = vec![Affine3A::IDENTITY; n];
-    let mut rt_act = vec![Affine3A::IDENTITY; n];
-    let mut scalar_buf = vec![0.0_f32; src.scalars.len()];
     let times = if src.closing.is_some() {
         2 * src.n + 1
     } else {
         src.times()
     };
-    let mut errors = Vec::with_capacity(times * n);
-    let mut ratio = 0_f64;
-    let mut scalar_error = 0_f64;
-    let mut scalar_failure = false;
-    let mut failed = vec![false; src.segments()];
-
-    for t in 0..times {
-        let frame = (t / 2) % src.n;
-        let fraction = if t % 2 != 0 { 32_768 } else { 0 };
-        let sample_time = SampleTime::new(frame as u32, fraction);
-        runtime.sample(&clip, sample_time)?;
-        for (j, x) in locals.iter_mut().enumerate() {
-            *x = reference(src, j, t);
-        }
-        reference_pose
-            .as_mut()
-            .copy_from_transforms(&locals)
-            .map_err(|_| Verification)?;
-        runtime.models(src, &reference_pose, &mut rt_ref)?;
-        runtime.models(src, &runtime.pose, &mut rt_act)?;
-        if !src.scalars.is_empty() {
-            clip.sample_scalars(sample_time, &mut scalar_buf)
-                .map_err(|_| Verification)?;
-        }
-
-        let mut ok = true;
-        let reference = error_metric::fk(src, |j| locals[j]);
-        let pose = runtime.pose.as_ref();
-        let actual = error_metric::fk(src, |j| pose.transform(j));
-        for (j, b) in src.bones.iter().enumerate() {
-            // Both paths map any non-finite matrix to infinite shell error.
-            let e = error_metric::error(reference[j], actual[j], b.shell)
-                .max(error_metric::error(
-                    rt_ref[j].into(),
-                    rt_act[j].into(),
-                    b.shell,
-                ))
-                .max(error_metric::additive_error(
-                    src,
-                    locals[j].rotation,
-                    pose.rotation(j),
-                    b.shell,
-                ));
-            ok &= e <= b.tolerance;
-            if t % 2 == 0 {
-                ok &=
-                    error_metric::scale_ok(pose.scale(j), locals[j].scale, src.config.scale_floor);
-            }
-            errors.push(e);
-            ratio = ratio.max(e / b.tolerance);
-        }
-        for (id, c) in src.scalars.iter().enumerate() {
-            let x = scalar_reference(src, id, t);
-            let e = (scalar_buf[id] as f64 - x as f64).abs();
-            scalar_error = scalar_error.max(e);
-            scalar_failure |= e > c.tolerance;
-            ok &= e <= c.tolerance;
-        }
-        if !ok {
-            failed[frame >> src.shift] = true;
-            failed[(t.div_ceil(2) % src.n) >> src.shift] = true;
-        }
+    let mut errors = vec![0.; times * src.bones.len()];
+    let Stats {
+        ratio,
+        scalar_error,
+        scalar_failure,
+        failed: failures,
+    } = measure_grid(src, &clip, times, &mut errors)?;
+    let mut failed = vec![Vec::new(); src.segments()];
+    for (i, j) in failures {
+        failed[i].push(j);
+    }
+    for joints in &mut failed {
+        joints.sort_unstable();
+        joints.dedup();
     }
 
     let max_bone_error_m = errors.iter().copied().fold(0., f64::max);
@@ -269,7 +336,7 @@ pub(crate) fn certify(src: &SourceClip, bytes: Vec<u8>) -> Result<(CookReport, V
     let raw_bytes_estimate = 4
         * src.n
         * (10 * src.bones.len() + src.scalars.len() + 7 * usize::from(src.root.is_some()));
-    let precision_outcome = if !failed.contains(&true) {
+    let precision_outcome = if !scalar_failure && failed.iter().all(Vec::is_empty) {
         PrecisionOutcome::Certified
     } else {
         PrecisionOutcome::BestEffortExceeded

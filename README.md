@@ -36,32 +36,33 @@ Measured on Apple Silicon (`release` profile, 65-joint humanoid rig, 120 frames 
 
 | Operation (65 joints) | Median Latency | Notes |
 |---|---:|---|
-| `sample_joint` (single joint, $O(1)$) | **36.5 ns** | 32-joint rank checkpoints + 8-track prefixes |
-| `local_to_model_lod` (16 active joints) | **169.7 ns** | Precompiled ancestor closure |
-| `PoseBlender::blend_layers` (4 layers, NEON `Auto`) | **395.2 ns** | **8.55×** faster than `Scalar4` (0-bit deviation) |
-| `local_to_skinning_matrices` (full 65 joints) | **982.5 ns** | Full `Affine3A` FK + GPU `Mat4` palette |
-| `local_to_dual_quats` (65 rigid joints) | **3.12 µs** | Signed quaternion continuity + rigidity check |
-| `sample_pose` (random Motion Matching scrub) | **3.58 µs** | Identical to sequential (`3.59 µs`) — zero seek penalty |
-| `sample_pose_writer` (direct AoS `[Transform]`) | **4.16 µs** | Zero intermediate `AoSoA<8>` copy |
-| `sample_with_velocity` (pose + analytic $\dot{t}, \omega$) | **4.57 µs** | Exact `f64`-diff linear & NLERP angular velocity |
+| `sample_joint` (single joint, $O(1)$) | **12.9 ns** | 32-joint rank checkpoints + 8-track prefixes |
+| `local_to_model_lod` (16 active joints) | **165.5 ns** | Precompiled ancestor closure |
+| `PoseBlender::blend_layers` (4 layers, NEON `Auto`) | **389.7 ns** | **8.65×** faster than `Scalar4` (0-bit deviation) |
+| `sample_pose` (random Motion Matching scrub) | **707.1 ns** | 4/8-wide SIMD safe decode, identical to sequential (`707.2 ns`) |
+| `sample_pose_writer` (direct AoS `[Transform]`) | **860.1 ns** | Zero intermediate `AoSoA<8>` copy |
+| `sample_with_velocity` (pose + analytic $\dot{t}, \omega$) | **958.6 ns** | Exact `f64`-diff linear & NLERP angular velocity |
+| `local_to_skinning_matrices` (full 65 joints) | **962.3 ns** | Full `Affine3A` FK + GPU `Mat4` palette |
+| `local_to_dual_quats` (65 rigid joints) | **3.01 µs** | Signed quaternion continuity + rigidity check |
 
 Cold-cache single-core crowd scaling (2.08 MB 16-clip bank, 65-joint rigs) and offline `prepose-cook` throughput:
 
 | Workload | Median | Notes |
 |---|---:|---|
-| 1,000 characters, full pipeline (`2× sample` + blend + 65j skinning) | **15.79 ms/frame** | 63.3 K chars/s on 1 core |
-| 2,000 characters, far-LOD fast lane (`1× sample` + 16j LOD FK) | **14.28 ms/frame** | 140.0 K chars/s on 1 core |
-| 256 joints × 1,000 frames deep chain (`sample_pose` / skinning) | **17.93 µs / 3.96 µs** | Random-access scrub / full `Mat4` palette |
-| `prepose-cook` 65j × 120f (serial → Rayon parallel) | **142.1 ms → 31.4 ms** | **4.52×** speedup, 100% byte-identical |
+| 1,000 characters, full pipeline (`2× sample` + blend + 65j skinning) | **5.63 ms/frame** | **177.6 K chars/s** on 1 core |
+| 2,000 characters, full pipeline (`2× sample` + blend + 65j skinning) | **11.27 ms/frame** | Full 2,000-char crowd under 60 FPS on 1 core |
+| 2,000 characters, far-LOD fast lane (`1× sample` + 16j LOD FK) | **4.68 ms/frame** | **427.8 K chars/s** on 1 core |
+| 256 joints × 1,000 frames deep chain (`sample_pose` / skinning) | **3.63 µs / 4.03 µs** | Random-access scrub / full `Mat4` palette |
+| `prepose-cook` 65j × 120f (serial → Rayon parallel) | **34.0 ms → 7.11 ms** | **4.78×** speedup, 100% byte-identical |
 
-Frozen regression baselines (`crates/prepose-bench/baselines/v0.1.0_regression.json`, enforced ≤ 3% size drift) and paired C++ comparison against **ACL 2.2** & **ozz-animation** (evaluated by one shared independent `f64` FK shell-error oracle over 297,110 keyframe + midpoint samples):
+Paired C++ comparison against **ACL 2.2.99** & **ozz-animation 0.17.0** (evaluated by one shared independent `f64` FK shell-error oracle over 297,110 keyframe + midpoint samples):
 
-| Rig / Comparison (`humanoid_65j_120f`, 0.1 mm uniform target) | Bytes | Raw / packed | Random scrub | Independent Max Error |
-|---|---:|---:|---:|---:|
-| **`prepose` uniform (safe Rust, deterministic)** | 29,872 | **10.44×** | 3.92 µs | **0.088 mm** |
-| **`prepose` layered** (`0.01 mm` feet, `1.0 mm` cosmetic) | **26,240** | **11.89×** | 3.87 µs | 0.859 mm (**0.009 mm** feet) |
-| **ACL 2.2** (C++ `-O3`, NEON) | 27,459 | 11.36× | **0.37 µs** | 0.100 mm (`0.479 mm` agile mocap) |
-| **ozz-animation** (C++ Release, scalar on ARM64) | 55,963 | 5.58× | 3.16 µs (`9.21 µs` agile) | 3.286 mm |
+| Engine (`humanoid_65j_120f`, 0.1 mm uniform target) | Bytes | Raw / packed | Cook (1T / Rayon) | Random scrub | Independent Max Error |
+|---|---:|---:|---:|---:|---:|
+| **`prepose` uniform (safe Rust, deterministic)** | 29,872 | **10.44×** | 28.9 / **5.96 ms** | **817 ns** | **0.088 mm** |
+| **`prepose` layered** (`0.01 mm` feet, `1.0 mm` cosmetic) | **26,240** | **11.89×** | 27.3 / **5.75 ms** | **811 ns** | 0.859 mm (**0.009 mm** feet) |
+| **ACL 2.2** (C++ `-O3`, NEON) | 27,459 | 11.36× | 9.79 ms | **369 ns** | 0.100 mm (`0.479 mm` agile mocap) |
+| **ozz-animation** (C++ Release, scalar on ARM64) | 55,963 | 5.58× | 0.67 ms | 3,145 ns (`9,032 ns` agile) | 3.286 mm |
 
 See the full [C++ Shootout](https://latias94.github.io/prepose/benchmarks/cpp-shootout/) and [`shootout/`](shootout/README.md) for all 4 clips, methodology, and reproduction commands, plus [`fuzz/`](fuzz/README.md) for standalone `cargo-fuzz` targets.
 
