@@ -43,6 +43,9 @@ impl ClipView<'_> {
         if self.word(p) as u16 as usize != n || constants + animated > n || mixed > animated {
             return Err(InvalidScalarSection("counts"));
         }
+        if self.header.logical_frames == 0 && animated > 0 {
+            return Err(InvalidScalarSection("animated scalars in empty clip"));
+        }
         if self.word(p + 6) != 0 || self.word(p + 7) != 0 {
             return Err(NonZeroReservedBits);
         }

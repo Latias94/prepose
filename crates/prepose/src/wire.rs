@@ -13,7 +13,7 @@ pub struct ClipView<'a> {
     pub(crate) header: ClipHeader,
     pub(crate) sections: [SectionEntry; SECTION_COUNT],
     pub(crate) const_trans_count: u16,
-    const_scale_count: u16,
+    pub(crate) const_scale_count: u16,
 }
 
 /// Borrowed view over the optional `BFSL` depth-bucketed GPU FK schedule.

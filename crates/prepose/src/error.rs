@@ -253,6 +253,13 @@ pub enum BlendError {
     },
     /// Output pose lacks scale storage when blended pose requires non-unit scales.
     MissingScaleStorage,
+    /// Skeleton parent array violated topological parent-before-child ordering (`parent >= joint`).
+    InvalidTopology {
+        /// Offending joint index.
+        joint: usize,
+        /// Offending parent index.
+        parent: u16,
+    },
 }
 
 impl fmt::Display for BlendError {
@@ -278,6 +285,10 @@ impl fmt::Display for BlendError {
             Self::MissingScaleStorage => {
                 f.write_str("target pose lacks ScaleBlock8 storage for non-unit blended scales")
             }
+            Self::InvalidTopology { joint, parent } => write!(
+                f,
+                "invalid skeleton topology at joint {joint}: parent {parent} must be < {joint} or u16::MAX"
+            ),
         }
     }
 }

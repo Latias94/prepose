@@ -24,12 +24,13 @@ pub mod time;
 pub mod types;
 pub mod wire;
 
-pub use binding::ClipBinding;
+pub use binding::{ClipBinding, validate_binding_ref};
 pub use blend::{BlendLayer, BlendModeConfig, PoseBlender, blend_root_motion};
 pub use error::{BindError, BlendError, ClipError, FkError, SampleError};
 pub use fk::{
-    CompiledLodMask, local_to_dual_quats, local_to_model, local_to_skinning_affines_mapped,
-    local_to_skinning_matrices, local_to_skinning_matrices_mapped,
+    CompiledLodMask, local_to_dual_quats, local_to_model, local_to_model_lod,
+    local_to_skinning_affines_mapped, local_to_skinning_matrices,
+    local_to_skinning_matrices_mapped,
 };
 pub use format::{
     AdditiveMode, ClipHeader, DefaultPoseSource, DroppedAxis, MAX_JOINTS, MAX_SCALAR_TRACKS,
@@ -37,7 +38,10 @@ pub use format::{
     optional_flags, required_features, tlv_tag,
 };
 pub use math::{DeterministicFpGuard, SimdLevel, SimdMode};
-pub use time::ResolvedSamplePair;
+pub use time::{
+    ResolvedSamplePair, root_time_from_seconds_f64, root_time_from_ticks,
+    sample_time_from_seconds_f64, sample_time_from_ticks,
+};
 pub use types::{
     AccumulatorMeta, AdditivePoseRef, BoundingSphere, ClipBindingRef, DualQuat, JointVelocity,
     LocalPoseMut, LocalPoseRef, MissingJointPolicy, PoseAccumulatorMut, PoseWriter,

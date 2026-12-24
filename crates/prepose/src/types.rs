@@ -412,13 +412,37 @@ pub struct LocalPoseRef<'a> {
     pub(crate) all_scales_unit: bool,
 }
 
+#[derive(Debug)]
+pub(crate) enum ScaleFlag<'a> {
+    Owned(bool),
+    Borrowed(&'a mut bool),
+}
+
+impl ScaleFlag<'_> {
+    #[inline]
+    pub(crate) fn get(&self) -> bool {
+        match self {
+            Self::Owned(v) => *v,
+            Self::Borrowed(v) => **v,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, value: bool) {
+        match self {
+            Self::Owned(v) => *v = value,
+            Self::Borrowed(v) => **v = value,
+        }
+    }
+}
+
 /// Borrowed mutable `AoSoA<8>` local pose view (`#![no_std]` and `no_alloc` compatible).
 #[derive(Debug)]
 pub struct LocalPoseMut<'a> {
     pub(crate) joint_count: usize,
     pub(crate) tr: &'a mut [TrBlock8],
     pub(crate) scale: Option<&'a mut [ScaleBlock8]>,
-    pub(crate) all_scales_unit: bool,
+    pub(crate) all_scales_unit: ScaleFlag<'a>,
 }
 
 /// Owned `AoSoA<8>` local pose buffer (`alloc` feature).
@@ -635,7 +659,36 @@ impl<'a> LocalPoseMut<'a> {
             joint_count,
             tr: &mut tr[..blocks],
             scale: scale.map(|s| &mut s[..blocks]),
-            all_scales_unit: all_unit,
+            all_scales_unit: ScaleFlag::Owned(all_unit),
+        })
+    }
+
+    /// Construct a borrowed mutable `AoSoA<8>` pose view that propagates `all_scales_unit`
+    /// mutations directly back to the caller-owned flag (`no_alloc` safe).
+    #[inline]
+    pub fn try_new_tracked(
+        joint_count: usize,
+        tr: &'a mut [TrBlock8],
+        scale: Option<&'a mut [ScaleBlock8]>,
+        all_scales_unit: &'a mut bool,
+    ) -> Option<Self> {
+        let blocks = blocks_for_joints(joint_count);
+        if tr.len() < blocks {
+            return None;
+        }
+        if let Some(ref s) = scale {
+            if s.len() < blocks {
+                return None;
+            }
+        }
+        if scale.is_none() {
+            *all_scales_unit = true;
+        }
+        Some(Self {
+            joint_count,
+            tr: &mut tr[..blocks],
+            scale: scale.map(|s| &mut s[..blocks]),
+            all_scales_unit: ScaleFlag::Borrowed(all_scales_unit),
         })
     }
 
@@ -658,7 +711,7 @@ impl<'a> LocalPoseMut<'a> {
             joint_count: self.joint_count,
             tr: self.tr,
             scale: self.scale.as_deref(),
-            all_scales_unit: self.all_scales_unit,
+            all_scales_unit: self.all_scales_unit.get(),
         }
     }
 
@@ -682,14 +735,14 @@ impl<'a> LocalPoseMut<'a> {
 
     /// Conservative flag: `true` only when all joints are guaranteed to hold exact unit scale.
     #[inline]
-    pub const fn all_scales_unit(&self) -> bool {
-        self.all_scales_unit
+    pub fn all_scales_unit(&self) -> bool {
+        self.all_scales_unit.get()
     }
 
     /// Update the conservative `all_scales_unit` flag.
     #[inline]
     pub fn set_all_scales_unit(&mut self, all_unit: bool) {
-        self.all_scales_unit = all_unit || self.scale.is_none();
+        self.all_scales_unit.set(all_unit || self.scale.is_none());
     }
 
     /// Write translation for joint `i`.
@@ -716,15 +769,15 @@ impl<'a> LocalPoseMut<'a> {
     /// Write scale for joint `i`. Returns `false` if non-unit scale is requested without scale storage.
     #[inline]
     pub fn set_scale(&mut self, i: usize, s: Vec3) -> bool {
-        if s == Vec3::ONE && self.all_scales_unit {
+        if s == Vec3::ONE && self.all_scales_unit.get() {
             return true;
         }
         if let Some(blocks) = self.scale.as_deref_mut() {
-            if self.all_scales_unit {
+            if self.all_scales_unit.get() {
                 for blk in blocks.iter_mut() {
                     *blk = ScaleBlock8::IDENTITY;
                 }
-                self.all_scales_unit = false;
+                self.all_scales_unit.set(false);
             }
             let b = &mut blocks[i >> 3];
             let l = i & 7;
@@ -824,14 +877,14 @@ impl LocalPose {
         }
     }
 
-    /// Borrow as a mutable [`LocalPoseMut`].
+    /// Borrow as a mutable [`LocalPoseMut`], propagating `all_scales_unit` updates back in place.
     #[inline]
     pub fn as_mut(&mut self) -> LocalPoseMut<'_> {
         LocalPoseMut {
             joint_count: self.joint_count,
             tr: &mut self.tr,
             scale: self.scale.as_deref_mut(),
-            all_scales_unit: self.all_scales_unit,
+            all_scales_unit: ScaleFlag::Borrowed(&mut self.all_scales_unit),
         }
     }
 }

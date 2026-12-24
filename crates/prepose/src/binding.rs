@@ -184,6 +184,8 @@ mod tests {
         ClipView {
             bytes: &[],
             sections: [format::SectionEntry::default(); format::SECTION_COUNT],
+            const_trans_count: 0,
+            const_scale_count: 0,
             header: ClipHeader {
                 major: 0,
                 minor: 1,

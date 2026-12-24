@@ -180,7 +180,6 @@ impl PoseBlender {
     }
 
     /// Apply rotations in model axes and translations and scales in local axes.
-    /// Invalid parent ordering is reported as a count mismatch with the available prefix.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_additive_mesh_space(
         skeleton: &SkeletonView<'_>,
@@ -197,10 +196,7 @@ impl PoseBlender {
         check_count(n, model_rot_scratch.len())?;
         for (j, &parent) in skeleton.parents.iter().enumerate() {
             if parent != NO_PARENT && parent as usize >= j {
-                return Err(BlendError::JointCountMismatch {
-                    expected: j,
-                    actual: parent as usize + 1,
-                });
+                return Err(BlendError::InvalidTopology { joint: j, parent });
             }
         }
         let layer = BlendLayer {
@@ -471,7 +467,7 @@ impl SimdDispatch for Finalize<'_, '_, '_> {
                     sub,
                     core::array::from_fn(|i| s.select(empty, rq[i], q[i])),
                 );
-                if !out.all_scales_unit {
+                if !out.all_scales_unit.get() {
                     let sums = if acc.has_non_unit_scale() {
                         let block = &acc.scale.as_deref().unwrap()[b];
                         [load(&block.sx), load(&block.sy), load(&block.sz)]
@@ -560,10 +556,11 @@ impl SimdDispatch for Additive<'_, '_> {
                         core::array::from_fn(|i| s.select(inactive, old[i], q[i])),
                     );
                 }
-                if !layer.pose.all_scales_unit() || !base.all_scales_unit {
+                let base_unit = base.all_scales_unit.get();
+                if !layer.pose.all_scales_unit() || !base_unit {
                     let scale = &mut base.scale.as_deref_mut().unwrap()[b];
                     let apply_scale = |dst: &mut [f32; 8], delta| {
-                        let old = if base.all_scales_unit {
+                        let old = if base_unit {
                             one
                         } else {
                             s.load_f32s(&dst[sub..])
@@ -984,7 +981,7 @@ mod tests {
             skeleton_hash: 0,
         };
         let mut scratch = [Quat::IDENTITY];
-        assert!(
+        assert_eq!(
             PoseBlender::apply_additive_mesh_space(
                 &sk,
                 &mut base.as_mut(),
@@ -994,8 +991,11 @@ mod tests {
                 None,
                 &cfg,
                 &mut scratch
-            )
-            .is_err()
+            ),
+            Err(BlendError::InvalidTopology {
+                joint: 0,
+                parent: 0
+            })
         );
         assert_eq!(
             PoseBlender::apply_additive_local(

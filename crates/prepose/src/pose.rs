@@ -116,14 +116,10 @@ impl LocalPose {
         Ok(pose)
     }
 
-    /// Run an edit and propagate the view's scale flag back to the owner.
-    /// Use this for operations that can change scale presence, since [`Self::as_mut`]
-    /// copies that flag into the borrowed view.
+    /// Run an edit against [`Self::as_mut`].
     pub fn with_mut<R>(&mut self, edit: impl FnOnce(&mut LocalPoseMut<'_>) -> R) -> R {
         let mut view = self.as_mut();
-        let result = edit(&mut view);
-        self.all_scales_unit = view.all_scales_unit();
-        result
+        edit(&mut view)
     }
 
     /// Number of logical joints.
