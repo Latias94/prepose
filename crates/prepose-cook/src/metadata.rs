@@ -1,27 +1,77 @@
 use super::*;
 use error_metric::Point;
-use prepose::format::{SUBNORMAL_CUTOFF, tlv_tag};
+use glam::Affine3A;
+use prepose::SampleTime;
+use prepose::format::tlv_tag;
 
-pub(crate) fn bounds(src: &SourceClip, i: usize, locals: &[Vec<Transform>]) -> Result<[f32; 4]> {
-    let mut lo = Point([f64::INFINITY; 3]);
-    let mut hi = Point([f64::NEG_INFINITY; 3]);
+type Sphere = (Point, f64);
+
+/// Resolve the full packed clip before computing any inter-segment interval.
+/// Keep just one segment of probes plus the adjacent frame in memory.
+pub(crate) fn fill_bounds(src: &SourceClip, bytes: &mut [u8]) -> Result<()> {
+    let clip = verify::parse(src, bytes, false)?;
+    let (offset, _) = clip
+        .find_tlv(tlv_tag::BNDS)
+        .ok_or(CookError::Verification)?;
+    let mut runtime = verify::Runtime::new(src);
+    let mut models = vec![Affine3A::IDENTITY; src.bones.len()];
+    let mut probe = |time: SampleTime, out: &mut Vec<Sphere>| -> Result<()> {
+        runtime.sample(&clip, time)?;
+        runtime.models(src, &runtime.pose, &mut models)?;
+        out.clear();
+        for (b, &m) in src.bones.iter().zip(&models) {
+            if !m.is_finite() {
+                return Err(CookError::Overflow);
+            }
+            out.push(error_metric::extent(m.into(), b.radius));
+        }
+        Ok(())
+    };
+    let mut bounds = Vec::with_capacity(src.segments());
+    let (mut left, mut mid, mut right) = (Vec::new(), Vec::new(), Vec::new());
+    probe(SampleTime::ZERO, &mut left)?;
     let mut spheres = Vec::new();
-    for (f, frame) in src.span(i).enumerate() {
-        // A quantized extremum may lie just outside the source sphere.
-        let source = error_metric::fk(src, |j| src.bones[j].samples[frame]);
-        let decoded = error_metric::fk(src, |j| locals[j][2 * f]);
-        for world in [source, decoded] {
-            for (b, m) in src.bones.iter().zip(world) {
+    for i in 0..src.segments() {
+        spheres.clear();
+        for frame in src.span(i) {
+            // Keep the original source shells even when a fold moves the entire clip.
+            let source = error_metric::fk(src, |j| src.bones[j].samples[frame]);
+            for (b, m) in src.bones.iter().zip(source) {
                 let (p, r) = error_metric::extent(m, b.radius);
-                if !p.finite() || !r.is_finite() {
+                if !m.is_finite() || !r.is_finite() {
                     return Err(CookError::Overflow);
                 }
-                for a in 0..3 {
-                    lo.0[a] = lo.0[a].min(p.0[a] - r);
-                    hi.0[a] = hi.0[a].max(p.0[a] + r);
-                }
-                spheres.push((p, r));
+                spheres.push((p, r, 0.));
             }
+            // Runtime time normalization handles the wrap or clamped last interval.
+            probe(SampleTime::new(frame as u32, 32768), &mut mid)?;
+            probe(SampleTime::new(frame as u32 + 1, 0), &mut right)?;
+            for j in 0..left.len() {
+                let chord = (left[j].0 + right[j].0) * 0.5;
+                let sagitta = (mid[j].0 - chord).norm();
+                for (p, r) in [left[j], mid[j], right[j]] {
+                    spheres.push((p, r, sagitta + 1e-4 * p.norm()));
+                }
+            }
+            core::mem::swap(&mut left, &mut right);
+        }
+        bounds.push(enclose(&spheres)?);
+    }
+    for (dst, value) in bytes[4 * offset..]
+        .chunks_exact_mut(4)
+        .zip(bounds.into_iter().flatten())
+    {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+fn enclose(spheres: &[(Point, f64, f64)]) -> Result<[f32; 4]> {
+    let mut lo = Point([f64::INFINITY; 3]);
+    let mut hi = Point([f64::NEG_INFINITY; 3]);
+    for &(p, r, _) in spheres {
+        for a in 0..3 {
+            lo.0[a] = lo.0[a].min(p.0[a] - r);
+            hi.0[a] = hi.0[a].max(p.0[a] + r);
         }
     }
     // Measure the radius about the actual rounded center, then round outward.
@@ -31,15 +81,13 @@ pub(crate) fn bounds(src: &SourceClip, i: usize, locals: &[Vec<Transform>]) -> R
         .map(math::sanitize_zero_subnormal);
     let c = Point::from(Vec3::from_array(center));
     let distance = spheres
-        .into_iter()
-        .map(|(p, r)| (p - c).norm() + r)
+        .iter()
+        .map(|&(p, r, margin)| (p - c).norm() + r + margin)
         .fold(0., f64::max);
+    let distance = distance + 1e-5 * (1.0 + distance);
     let mut radius = distance as f32;
     if (radius as f64) < distance {
         radius = f32::from_bits(radius.to_bits() + 1);
-    }
-    if radius > 0. {
-        radius = radius.max(SUBNORMAL_CUTOFF);
     }
     if !radius.is_finite() || !c.finite() {
         return Err(CookError::Overflow);
@@ -76,18 +124,15 @@ fn schedule(src: &SourceClip, out: &mut Vec<u32>) {
         out.push(lo as u32 | (order.next().unwrap_or(0) as u32) << 16);
     }
 }
-pub(crate) fn append(src: &SourceClip, plan: &optimize::Plan, out: &mut Vec<u32>) -> Result<()> {
+pub(crate) fn append(src: &SourceClip, out: &mut Vec<u32>) {
     if src.bones.is_empty() {
-        return Ok(());
+        return;
     }
     if src.config.emit_bnds && src.n > 0 {
         out.extend([tlv_tag::BNDS, 4 * src.segments() as u32]);
-        for block in &plan.segments {
-            out.extend(block.bounds?.map(f32::to_bits));
-        }
+        out.resize(out.len() + 4 * src.segments(), 0);
     }
     if src.config.emit_bfsl {
         schedule(src, out);
     }
-    Ok(())
 }

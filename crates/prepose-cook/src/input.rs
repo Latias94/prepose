@@ -166,6 +166,10 @@ impl BonePrecisionPreset {
 /// Compression, preprocessing and metadata policy.
 #[derive(Clone, Debug)]
 pub struct CookConfig {
+    /// Limit on estimated dense working storage, in bytes (default 512 MiB).
+    pub max_working_bytes: usize,
+    /// Limit on the padded output file, in bytes (default 256 MiB).
+    pub max_output_bytes: usize,
     /// 4 or 5. Automatic selects 5 for at most 32 frames and 4 otherwise.
     pub segment_shift: Option<u8>,
     /// Precision of unlisted joints.
@@ -194,6 +198,8 @@ pub struct CookConfig {
 impl Default for CookConfig {
     fn default() -> Self {
         Self {
+            max_working_bytes: 512 * 1024 * 1024,
+            max_output_bytes: prepose::ValidationLimits::default().max_bytes,
             segment_shift: None,
             default_precision: BonePrecisionPreset::StandardLimb,
             per_bone_precision: vec![],
@@ -262,6 +268,20 @@ pub struct CookReport {
 /// Invalid input, unrepresentable data or an internal round-trip failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CookError {
+    /// Estimated dense working storage exceeds the configured budget.
+    WorkingSetExceeded {
+        /// Estimated bytes before allocating the dense grid.
+        estimated_bytes: u64,
+        /// Configured working storage limit.
+        max_bytes: u64,
+    },
+    /// Padded wire size exceeds the configured budget.
+    OutputSizeExceeded {
+        /// Padded file size.
+        actual_bytes: u64,
+        /// Configured output limit.
+        max_bytes: u64,
+    },
     /// Invalid source or configuration.
     Invalid(&'static str),
     /// Size or numeric range exceeded.
@@ -272,6 +292,20 @@ pub enum CookError {
 impl core::fmt::Display for CookError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::WorkingSetExceeded {
+                estimated_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "estimated working set {estimated_bytes} bytes exceeds {max_bytes} bytes"
+            ),
+            Self::OutputSizeExceeded {
+                actual_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "output size {actual_bytes} bytes exceeds {max_bytes} bytes"
+            ),
             Self::Invalid(s) => f.write_str(s),
             Self::Overflow => f.write_str("clip size or numeric overflow"),
             Self::Verification => f.write_str("invalid encoded clip"),

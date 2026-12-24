@@ -8,6 +8,8 @@ use prepose::format::{
 pub(crate) struct Bone {
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    pub raw_default: Transform,
+    pub scale_default_floored: bool,
     pub default: Transform,
     pub samples: Vec<Transform>,
     pub step: [bool; 3],
@@ -25,7 +27,76 @@ pub(crate) struct Root {
     pub cycle: [f32; 7],
     pub step: bool,
 }
+pub(crate) fn root_transform([x, y, z, a, b, c, d]: [f32; 7]) -> Transform {
+    Transform::new(
+        Vec3::new(x, y, z),
+        math::quat_safe_norm(Quat::from_xyzw(a, b, c, d), Quat::IDENTITY),
+        Vec3::ONE,
+    )
+}
+
+pub(crate) fn root_matches(a: Transform, b: Transform) -> bool {
+    let q = if math::quat_dot(a.rotation, b.rotation) < 0. {
+        -b.rotation
+    } else {
+        b.rotation
+    };
+    let d = a.rotation - q;
+    a.is_finite()
+        && b.is_finite()
+        && (Point::from(a.translation) - Point::from(b.translation)).norm() <= 1e-5
+        && math::quat_dot(d, d) <= 1e-10
+}
+impl Root {
+    pub fn seam(&self) -> Transform {
+        let first = root_transform(self.samples[0]);
+        let cycle = root_transform(self.cycle);
+        Transform::new(
+            first.translation + math::quat_mul_vec3(first.rotation, cycle.translation),
+            math::quat_safe_norm(
+                math::quat_mul(first.rotation, cycle.rotation),
+                Quat::IDENTITY,
+            ),
+            Vec3::ONE,
+        )
+    }
+    fn can_trim(&self) -> bool {
+        let n = self.samples.len();
+        if n == 2 && !self.step {
+            return false;
+        }
+        let end = root_transform(self.samples[n - 1]);
+        let seam = self.seam();
+        let mid =
+            |b| error_metric::blend(root_transform(self.samples[n - 2]), b, 0.5, [self.step; 3]);
+        root_matches(end, seam) && root_matches(mid(end), mid(seam))
+    }
+}
+
+impl Scalar {
+    fn can_trim(&self) -> bool {
+        let last = self.values.len() - 1;
+        let mid = |x| {
+            if self.step[last - 1] {
+                self.values[last - 1]
+            } else {
+                math::lerp_f32(self.values[last - 1], x, 0.5)
+            }
+        };
+        let close = |a: f32, b: f32| a == b || (a as f64 - b as f64).abs() < 0.25 * self.tolerance;
+        self.step[0] == self.step[last]
+            && close(self.values[0], self.values[last])
+            && close(mid(self.values[0]), mid(self.values[last]))
+    }
+}
+/// Authored endpoint retained for certification of the shortened closing interval.
+pub(crate) struct ClosingFrame {
+    pub bones: Vec<Transform>,
+    pub scalars: Vec<f32>,
+    pub root: Option<[f32; 7]>,
+}
 pub(crate) struct SourceClip<'a> {
+    pub closing: Option<ClosingFrame>,
     pub raw: &'a RawClip,
     pub config: &'a CookConfig,
     pub n: usize,
@@ -49,6 +120,7 @@ impl SourceClip<'_> {
     }
 }
 
+type Rate = (u32, u32);
 type Wide = [f64; 4];
 trait Key: Copy {
     const ROT: bool = false;
@@ -80,17 +152,17 @@ fn unit(v: Wide) -> Result<Wide> {
     }
     Ok(v.map(|x| x / len))
 }
-fn frames(seconds: f64, rate: f64) -> Result<usize> {
+fn frames(seconds: f64, rate: Rate) -> Result<usize> {
     if !seconds.is_finite() || seconds < 0. {
         return Err(Invalid("invalid duration"));
     }
-    let last = (seconds * rate).round();
+    let last = (seconds * rate.0 as f64 / rate.1 as f64).round();
     if last >= ValidationLimits::default().max_frames as f64 {
         return Err(Overflow);
     }
     Ok(last as usize + 1)
 }
-fn validate<K: Key>(track: &RawKeyframeTrack<K>, rate: f64) -> Result<usize> {
+fn validate<K: Key>(track: &RawKeyframeTrack<K>, rate: Rate) -> Result<usize> {
     use RawKeyframeTrack::*;
     let (keys, n) = match track {
         Uniform(v) => (v, v.len()),
@@ -129,7 +201,7 @@ fn validate<K: Key>(track: &RawKeyframeTrack<K>, rate: f64) -> Result<usize> {
     }
     Ok(n)
 }
-fn sample<K: Key>(track: &RawKeyframeTrack<K>, frame: usize, rate: f64) -> Result<Wide> {
+fn sample<K: Key>(track: &RawKeyframeTrack<K>, frame: usize, rate: Rate) -> Result<Wide> {
     use RawKeyframeTrack::*;
     let v = match track {
         Uniform(v) => v
@@ -144,7 +216,7 @@ fn sample<K: Key>(track: &RawKeyframeTrack<K>, frame: usize, rate: f64) -> Resul
             out_tangents,
             interpolation,
         } => {
-            let time = frame as f64 / rate;
+            let time = (frame as f64 * rate.1 as f64) / rate.0 as f64;
             let i = times_sec.partition_point(|&t| t <= time).saturating_sub(1);
             let a = values[i].wide();
             if time <= times_sec[i]
@@ -163,6 +235,9 @@ fn sample<K: Key>(track: &RawKeyframeTrack<K>, frame: usize, rate: f64) -> Resul
                     let u2 = u * u;
                     let u3 = u2 * u;
                     core::array::from_fn(|k| {
+                        if a[k].to_bits() == b[k].to_bits() && left[k] == 0. && right[k] == 0. {
+                            return a[k];
+                        }
                         (2. * u3 - 3. * u2 + 1.) * a[k]
                             + (u3 - 2. * u2 + u) * dt * left[k]
                             + (-2. * u3 + 3. * u2) * b[k]
@@ -210,7 +285,7 @@ fn positions(
     default: Vec3,
     joint: Option<u16>,
     n: usize,
-    rate: f64,
+    rate: Rate,
     cfg: &CookConfig,
     log: &mut Vec<CookDiagnostic>,
 ) -> Result<Vec<Point>> {
@@ -255,7 +330,7 @@ fn root_sample(p: Point, q: Wide) -> Result<[f32; 7]> {
 fn trajectory(
     root: &RawRootMotion,
     n: usize,
-    rate: f64,
+    rate: Rate,
     cfg: &CookConfig,
     log: &mut Vec<CookDiagnostic>,
 ) -> Result<Root> {
@@ -300,13 +375,16 @@ fn trajectory(
         step: root.step,
     })
 }
-fn digest(parents: &[u16], rest: &[Transform]) -> u64 {
+/// Compute the default FNV-1a binding digest from the original parents and rest pose.
+/// Ignores the optional override, precision settings and scale floor. Equivalent
+/// quaternion hemispheres and signed zeros share a canonical representation.
+pub fn compute_skeleton_hash(skeleton: &RawSkeleton) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     let mut feed = |byte: u8| hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-    for p in parents {
+    for p in &skeleton.parents {
         p.to_le_bytes().into_iter().for_each(&mut feed);
     }
-    for x in rest {
+    for x in &skeleton.rest_pose {
         let q = x.rotation.to_array();
         let sign = if q.iter().rev().find(|&&v| v != 0.).is_some_and(|&v| v < 0.) {
             -1.
@@ -328,7 +406,7 @@ fn digest(parents: &[u16], rest: &[Transform]) -> u64 {
     }
     hash
 }
-fn grid(clip: &RawClip, rate: f64) -> Result<usize> {
+fn grid(clip: &RawClip, rate: Rate) -> Result<usize> {
     let mut n = 0;
     for j in &clip.joints {
         if let Some(t) = &j.rotation {
@@ -357,7 +435,7 @@ fn grid(clip: &RawClip, rate: f64) -> Result<usize> {
     }
     Ok(n)
 }
-fn scalar(t: &RawScalarTrack, n: usize, rate: f64) -> Result<Scalar> {
+fn scalar(t: &RawScalarTrack, n: usize, rate: Rate) -> Result<Scalar> {
     let tolerance = t.error_tolerance.unwrap_or(1e-4);
     if !tolerance.is_finite() || tolerance < 0. {
         return Err(Invalid("invalid scalar tolerance"));
@@ -393,6 +471,31 @@ fn validate_rule(rule: BonePrecisionRule) -> Result<()> {
     }
     Ok(())
 }
+fn check_working_set(raw: &RawClip, frames: usize, limit: usize) -> Result<()> {
+    // Global folding retains both the reference grid and a subtree cache at
+    // integer and half frames. Include local poses, track values and scratch.
+    let bone_bytes = error_metric::working_bytes_per_bone_frame();
+    let scalar_bytes = size_of::<(f32, bool)>() + 2 * size_of::<Value>();
+    let root_bytes = if raw.root_motion.is_some() {
+        size_of::<(Point, Wide, [f32; 7])>()
+    } else {
+        0
+    };
+    let per_frame = (raw.joints.len() as u64)
+        .checked_mul(bone_bytes as u64)
+        .and_then(|v| v.checked_add((raw.scalars.len() as u64).checked_mul(scalar_bytes as u64)?))
+        .and_then(|v| v.checked_add(root_bytes as u64))
+        .ok_or(Overflow)?;
+    let estimated_bytes = per_frame.checked_mul(frames as u64).ok_or(Overflow)?;
+    if estimated_bytes > limit as u64 {
+        return Err(CookError::WorkingSetExceeded {
+            estimated_bytes,
+            max_bytes: limit as u64,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare<'a>(
     sk: &RawSkeleton,
     raw: &'a RawClip,
@@ -433,8 +536,9 @@ pub(crate) fn prepare<'a>(
             .get_mut(i as usize)
             .ok_or(Invalid("unknown precision joint"))? = preset.rule();
     }
-    let rate = raw.sample_rate_num as f64 / raw.sample_rate_den as f64;
+    let rate = (raw.sample_rate_num, raw.sample_rate_den);
     let n = grid(raw, rate)?;
+    check_working_set(raw, n, config.max_working_bytes)?;
     let mut diagnostics = vec![];
     let mut rest = sk.rest_pose.clone();
     let mut bones: Vec<Bone> = Vec::with_capacity(count);
@@ -447,11 +551,12 @@ pub(crate) fn prepare<'a>(
         }
         x.rotation = Quat::from_array(narrow(unit(x.rotation.wide())?)?);
         x.scale = floor(x.scale, config.scale_floor, &mut changed);
-        let default = if raw.default_pose_source == DefaultPoseSource::SkeletonBindPose {
-            *x
-        } else {
-            Transform::IDENTITY
-        };
+        let (raw_default, default) =
+            if raw.default_pose_source == DefaultPoseSource::SkeletonBindPose {
+                (sk.rest_pose[i], *x)
+            } else {
+                (Transform::IDENTITY, Transform::IDENTITY)
+            };
         let mut samples: Vec<Transform> = Vec::with_capacity(n);
         let positions = positions(
             joint.translation.as_ref(),
@@ -467,7 +572,12 @@ pub(crate) fn prepare<'a>(
                 Some(t) => Quat::from_array(narrow(sample(t, f, rate)?)?),
                 None => default.rotation,
             };
-            if f > 0 && math::quat_dot(samples[f - 1].rotation, q) < 0. {
+            // At an additive half-turn the authored hemisphere determines the
+            // direction at partial weight, even if the previous key disagrees.
+            if raw.additive_mode == AdditiveMode::None
+                && f > 0
+                && math::quat_dot(samples[f - 1].rotation, q) < 0.
+            {
                 q = -q;
             }
             let scale = match &joint.scale {
@@ -495,6 +605,8 @@ pub(crate) fn prepare<'a>(
         validate_rule(rule)?;
         let radius = rule.shell_radius as f64;
         bones.push(Bone {
+            raw_default,
+            scale_default_floored: raw_default.scale != default.scale,
             default,
             parent,
             children: vec![],
@@ -509,17 +621,34 @@ pub(crate) fn prepare<'a>(
             tolerance: rule.error_tolerance as f64,
         });
     }
+    // In compensated FK each local scale acts only on its own shell and
+    // immediate child offsets. Propagate the remaining reach in rigid axes.
+    let max_scale: Vec<_> = bones
+        .iter()
+        .zip(&rest)
+        .map(|(b, x)| {
+            b.samples
+                .iter()
+                .chain([x])
+                .map(|x| x.scale.abs().max_element() as f64)
+                .fold(0., f64::max)
+        })
+        .collect();
     for i in (0..count).rev() {
         if let Some(p) = bones[i].parent {
-            let reach = bones[i]
-                .samples
-                .iter()
-                .chain([&rest[i]])
-                .map(|x| {
-                    Point::from(x.translation).norm()
-                        + bones[i].shell * x.scale.abs().max_element() as f64
-                })
-                .fold(0., f64::max);
+            let mut reach = 0.0_f64;
+            for x in bones[i].samples.iter().chain([&rest[i]]) {
+                let offset = Point::from(x.translation).norm();
+                let scale = x.scale.abs().max_element() as f64;
+                let extent = match config.scale_inheritance {
+                    ScaleInheritance::FullAffine => offset + bones[i].shell * scale,
+                    ScaleInheritance::IgnoreParentScale => {
+                        let tail = (bones[i].radius * scale).max(bones[i].shell);
+                        max_scale[p] * offset + tail
+                    }
+                };
+                reach = reach.max(extent);
+            }
             if !reach.is_finite() {
                 return Err(Overflow);
             }
@@ -539,8 +668,9 @@ pub(crate) fn prepare<'a>(
         .collect::<Result<Vec<_>>>()?;
     let hash = sk
         .skeleton_hash
-        .unwrap_or_else(|| digest(&sk.parents, &rest));
+        .unwrap_or_else(|| compute_skeleton_hash(sk));
     let mut source = SourceClip {
+        closing: None,
         raw,
         config,
         n,
@@ -555,23 +685,27 @@ pub(crate) fn prepare<'a>(
     if raw.looping
         && config.deduplicate_loop_end_frame
         && n >= 2
-        && source.scalars.iter().all(|s| {
-            s.step[0] == s.step[n - 1]
-                && (s.values[0] as f64 - s.values[n - 1] as f64).abs() <= s.tolerance
-        })
+        && source.scalars.iter().all(Scalar::can_trim)
+        && source.root.as_ref().is_none_or(Root::can_trim)
         && error_metric::matching_endpoints(&source)
     {
         source.n -= 1;
-        for b in &mut source.bones {
-            b.samples.pop();
-        }
-        for s in &mut source.scalars {
-            s.values.pop();
-            s.step.pop();
-        }
-        if let Some(r) = &mut source.root {
-            r.samples.pop();
-        }
+        source.closing = Some(ClosingFrame {
+            bones: source
+                .bones
+                .iter_mut()
+                .map(|b| b.samples.pop().unwrap())
+                .collect(),
+            scalars: source
+                .scalars
+                .iter_mut()
+                .map(|s| {
+                    s.step.pop();
+                    s.values.pop().unwrap()
+                })
+                .collect(),
+            root: source.root.as_mut().and_then(|r| r.samples.pop()),
+        });
         source.diagnostics.push(CookDiagnostic::LoopEndRemoved);
     }
     source.shift = config
