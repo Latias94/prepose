@@ -1,0 +1,49 @@
+---
+title: Cooking and precision
+description: Assign per-bone error budgets and check a real-decode certificate.
+---
+`cook(&skeleton, &clip, &config)` takes in-memory data. Convert source coordinates and units first. Parents must precede their children, with `NO_PARENT` for roots. Supply one `RawJointTrack` per joint. Select `SkeletonBindPose` when absent channels should inherit rest values. The default source is identity.
+
+## Assign a physical budget
+
+| Preset | Shell radius | Allowed error | Typical joint |
+| --- | ---: | ---: | --- |
+| `PrecisionContact` | 3 cm | 0.01 mm | Foot, pelvis |
+| `StandardLimb` | 3 cm | 0.1 mm | Elbow |
+| `SocketAttachment` | Chosen reach | 0.1 mm | Camera or weapon |
+| `Cosmetic` | 3 cm | 1.0 mm | Hair or cloth |
+
+```rust
+use prepose_cook::{BonePrecisionPreset::*, CookConfig};
+let config = CookConfig {
+    per_bone_precision: vec![
+        (0, PrecisionContact),
+        (9, SocketAttachment { shell_radius: 0.75 }),
+        (18, PrecisionContact),
+        (24, Cosmetic),
+    ],
+    emit_bfsl: true,
+    enable_frame_stripping: true,
+    ..Default::default()
+};
+```
+
+Here the skeleton must have at least 25 joints. Unlisted joints use `StandardLimb`. The last override wins. A supplied `bone_shell_radii` array replaces preset radii. Choose a socket radius reaching the furthest visible point on its prop. A small angular error at the wrist can move the muzzle much further.
+
+## Preserve source semantics
+
+The cooker resamples uniform or sparse input onto a rational frame grid. STEP holds a key, LINEAR interpolates, and CUBICSPLINE evaluates Hermite tangents offline. Preserve authored quaternion signs and tangents through cubic evaluation. Flipping one endpoint early changes the entire arc.
+
+`scale_floor` defaults to `1e-4` and clamps small magnitudes while preserving sign, including negative zero. Inspect `ScaleFloored` diagnostics. The cooker propagates reach up the hierarchy according to the chosen [scale convention](../../concepts/scale-inheritance-and-dqs/). If you enable rebasing for extreme translations, retain and restore the reported origin in the host.
+
+For a looping export with a redundant endpoint, enable `deduplicate_loop_end_frame`. The cooker measures the root cycle before dropping the closing sample. Check for `LoopEndRemoved` and inspect the wrap interval. Frame stripping is separate. It can remove interior transform keys while keeping logical time, endpoints and scale signs. The default strip tolerance factor is 0.5. Check `view.header().has_stripped_frames()` to see whether any removal survived certification.
+
+## Understand the certificate
+
+For translation difference `d`, linear matrix difference `D` and shell radius `r`, the error bound is `length(d) + r * sqrt(max_row_sum(abs(transpose(D) * D)))`. This spectral bound covers the entire sphere at a probe time. The optimizer searches leaves to root using error divided by each joint's tolerance, so a large cosmetic allowance cannot hide a foot violation.
+
+The cooker parses the emitted bytes, samples frames and half frames, then compares reference and decoded FK with both high-precision math and real `f32` `local_to_model`. It can retry without stripping and raise widths. Inspect `precision_outcome` even on `Ok`. Reject `BestEffortExceeded` when the asset requires certification. The maximum normalized ratio ρ must be at most one. The probe grid does not guarantee a bound at every continuous instant or after arbitrary runtime blending.
+
+## Bound tool memory
+
+`max_working_bytes` limits estimated dense storage (512 MiB by default). `max_output_bytes` limits the padded file (256 MiB). Treat `WorkingSetExceeded` and `OutputSizeExceeded` separately. Shorten or split the source to reduce dense working memory. To shrink a file, review unnecessary tracks, optional metadata and distant cosmetic budgets before relaxing contact tolerances.

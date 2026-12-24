@@ -1,0 +1,14 @@
+---
+title: Integration guides
+description: Plan an animation pipeline from source tracks to solver inputs or a GPU palette.
+---
+Start with a single character, one looping clip and a known rest pose. Check that the rest palette is identity before enabling compression or overlays. This isolates coordinate and inverse-bind mistakes from animation error.
+
+| Task | Guide | Acceptance check |
+| --- | --- | --- |
+| Bake a loop | [Cooking and precision](./cooking-and-precision/) | The loop closes once and the report certifies its error budgets. |
+| Add a partial overlay | [Blending and bindings](./blending-and-bindings/) | A hand-only layer leaves the legs unchanged. |
+| Move a controller | [Root motion and scalars](./root-motion-and-scalars/) | One whole cycle advances the character while the pose wraps. |
+| Connect a solver | [afterpose integration](./afterpose-integration/) | Local transforms reach the solver in the target skeleton order. |
+
+Store the skeleton hash, scale convention, curve index meanings and units with the asset. The clip stores samples and timing. The host decides what a given curve drives and when to switch states.

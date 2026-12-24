@@ -1,0 +1,39 @@
+---
+title: Measured performance
+description: Apple Silicon latency medians and layered-precision compression results.
+---
+The [v0.1 measurements](https://github.com/Latias94/prepose#measured-performance--compression) use Apple Silicon, release mode and a 65-joint humanoid with 120 frames at 30 Hz. Each row measures its stated kernel. Mounting and offline cooking are separate costs.
+
+| Operation | Median | Work |
+| --- | ---: | --- |
+| `sample_joint` | **36.5 ns** | O(1) local transform |
+| `local_to_model_lod` | **169.7 ns** | 16 active joints with compiled ancestors |
+| `PoseBlender::blend_layers` | **395.2 ns** | Four layers, NEON Auto, **8.55×** vs Scalar4 |
+| `local_to_skinning_matrices` | **982.5 ns** | 65 joints and full Mat4 palette |
+| `local_to_dual_quats` | 3.12 µs | Rigid checks and signed continuity |
+| `sample_pose`, random scrub | **3.58 µs** | Motion matching seeks |
+| `sample_pose`, sequential | **3.59 µs** | Same rig in playback order |
+| `sample_pose_writer` | 4.16 µs | Direct array of transforms |
+| `sample_with_velocity` | 4.57 µs | Pose plus analytic velocities |
+
+The random and sequential medians differ by 0.01 µs. This is consistent with stateless seeking. For a single attachment, `sample_joint` gives a local transform. Add ancestor FK when budgeting its world position.
+
+## Layered compression
+
+Contacts use 0.01 mm, limbs 0.1 mm, hands a 0.75 m socket shell and distal chains cosmetic precision.
+
+| Joints × frames | Raw / packed | Maximum ρ | Result |
+| --- | ---: | ---: | --- |
+| 24 × 75 | 5.37× | 0.900 | Certified |
+| 65 × 120 | 11.03× | 0.902 | Certified |
+| 128 × 64 | 13.69× | 0.900 | Certified |
+
+`CookReport` estimates raw bytes as four times the frame count times the sum of ten components per joint, one per scalar and seven if root motion is present. Packed size includes metadata and padding. The [sandbox](../../sandbox/) generates its own motion, scalar tracks and metadata. Its ratios and browser timings vary independently.
+
+## Reproduce locally
+
+```sh
+cargo bench -p prepose-bench --bench pipeline
+```
+
+Record the CPU, selected SIMD backend, compiler, feature set and rig. Compare kernel medians on the same machine. A frame budget also needs animation scheduling, downstream solvers, transfers and rendering.

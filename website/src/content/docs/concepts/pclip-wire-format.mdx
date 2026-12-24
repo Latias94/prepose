@@ -1,0 +1,68 @@
+---
+title: pclip v0.1 wire format
+description: Read the header, locate eight sections and validate an untrusted animation clip.
+---
+The container uses little-endian `u32` words. Multiply absolute word offsets by four to address bytes. The **length** is a multiple of 16 bytes, so consecutive clips starting at an aligned address stay aligned in a WebGPU Mega-SSBO. A CPU `ClipView` accepts a slice starting at any byte address. Never cast it to a Rust struct.
+
+## The 128-byte header and directory
+
+Words 0–15 form the 64-byte common header. Packed fields below are listed from low to high bits.
+
+| Word | Byte | Contents |
+| --- | ---: | --- |
+| 0 | 0 | Magic `PCLP`, integer `0x504C4350` |
+| 1 | 4 | Major `0`, minor `1`, each `u16` |
+| 2 | 8 | `total_words`, exact file size divided by four |
+| 3 | 12 | Required features, bits 0–5 for loop wrap, animated scale, uniform scale, root, scalars and stripped frames |
+| 4 | 16 | Optional flags, bits 0–4 for stored unit scale, metadata, uniform-only scale, negative scale and scale compensation |
+| 5 | 20 | Joint and scalar counts, each `u16` |
+| 6 | 24 | Logical frame count before stripping |
+| 7 | 28 | Sample rate numerator |
+| 8 | 32 | Sample rate denominator |
+| 9 | 36 | Segment count, rounded up from logical frames divided by capacity |
+| 10 | 40 | Four bytes for `segment_shift` (4 or 5), default pose source, additive mode and reserved zero |
+| 11–12 | 44 | `skeleton_hash`, low word first, zero if unbound |
+| 13 | 52 | Animated rotation and translation counts, each `u16` |
+| 14 | 56 | Animated scale and constant rotation counts, each `u16` |
+| 15 | 60 | CRC32C of the entire container with bytes 60–63 treated as zero |
+| 16–31 | 64 | Eight pairs of absolute `offset_words` and `len_words`. An absent section uses `(0, 0)`. |
+
+Default values come from identity (0), skeleton bind pose (1) or additive identity (2). Additive modes are absolute (0), local right multiply (1) and mesh space (2).
+
+## Section directory
+
+| ID | Words | Section | Payload |
+| --- | --- | --- | --- |
+| 0 | 16–17 | Classification | Two-bit default, constant or animated classes, STEP flags and 32-joint rank checkpoints |
+| 1 | 18–19 | Constants | Rotation tags and constant R/T/S components |
+| 2 | 20–21 | Clip ranges | Minima and extents for animated tracks, eight floats for R, six for T or XYZ scale, two for uniform scale |
+| 3 | 22–23 | Segment directory | Eight words per transform segment |
+| 4 | 24–25 | Segment payload | Formats, ranges, eight-track bit prefixes and frame-major packed samples |
+| 5 | 26–27 | Root motion | High-precision trajectory and cycle transform |
+| 6 | 28–29 | Scalar curves | Independent scalar data and interpolation modes |
+| 7 | 30–31 | Metadata | Optional tag, length and value records |
+
+## Locate a joint
+
+Shift the frame index right by `segment_shift` to pick a 16- or 32-frame segment. Its descriptor stores the frame count and flags, resident mask, bits per frame, four word offsets (format, range, prefix, animated) and logical bit length. Both endpoints must be resident. Popcount gives the stored rank. Missing frames interpolate between surrounding residents, including across segment and loop seams.
+
+A checkpoint bounds the classification scan to one 32-joint group. A prefix skips complete groups of eight animated tracks. Extract bits least-significant first across two adjacent words. The logical bit count is `popcount(mask) * bits_per_frame`.
+
+Each animated rotation chooses a dropped axis per segment. Flip the quaternion when that component is negative. The clip range always indexes physical XYZW so a different segment can drop a different axis. Width 0 is a segment constant, 1–23 are quantized, 30 stores raw XYZW and 31 stores raw kept components. A single segment omits ranges with `range_words_offset = 0`. Otherwise each slot takes `2k` bytes for `k` kept components (three or one), including zeroed slots at widths 30 and 31.
+
+## Metadata and limits
+
+A TLV starts with a four-byte tag and payload length in words. Skip unknown tags by length. `BNDS` stores a 16-byte object-space sphere per segment. `BFSL` stores maximum depth, joint count, level offsets with a terminal sentinel and packed `u16` joint indices. A scheduler can process one depth at a time, with a dependency barrier between depths.
+
+```rust
+use prepose::{ClipView, ValidationLimits};
+let limits = ValidationLimits {
+    max_bytes: 8 * 1024 * 1024,
+    max_joints: 256,
+    max_frames: 18_000,
+    ..Default::default()
+};
+let view = ClipView::parse_with_limits(bytes, limits)?;
+```
+
+Defaults allow 256 MiB, 65,534 joints, 65,534 scalars, 1,000,000 frames and 65,536 segments. Keep checksum verification enabled. Parsing checks ranges, reserved bits, exact prefixes, ranks, mask endpoints and numeric validity, including nonzero magnitudes below `2^-120`. Unknown required bits reject the clip. CRC32C detects corruption but does not authenticate its producer.

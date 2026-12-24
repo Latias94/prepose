@@ -1,0 +1,33 @@
+---
+title: AoSoA and zero allocation
+description: Size eight-lane pose blocks and provide caller-owned storage.
+---
+An `AoSoA<8>` pose groups joints in blocks of eight. The block index is `j >> 3` and the lane is `j & 7`. Within a block each component is a contiguous array of eight `f32` values.
+
+| Storage | Per block | 65 joints (nine blocks) |
+| --- | ---: | ---: |
+| `TrBlock8`, quaternion XYZW and translation XYZ | 224 B | 2,016 B |
+| Optional `ScaleBlock8`, XYZ | 96 B | 864 B |
+| Blend weight sums | 32 B | 288 B |
+
+## Stack-only sampling
+
+For a two-joint rigid clip with identity defaults, one block is enough. Only the first two lanes belong to the skeleton.
+
+```rust
+use prepose::{ClipBindingRef, LocalPoseMut, SampleTime, TrBlock8};
+let mut tr = [TrBlock8::IDENTITY; 1];
+let mut out = LocalPoseMut::try_new(2, &mut tr, None).unwrap();
+let binding = ClipBindingRef::Identity { joint_count: 2 };
+view.sample_pose(SampleTime::ZERO, binding, None, &mut out)?;
+```
+
+For a `no_alloc` blend, supply separate zeroed TR sums, optional scale sums, `[[0.0_f32; 8]; BLOCKS]` weights and `AccumulatorMeta` to `PoseAccumulatorMut::try_new`. Keep output storage separate from sums. See the [stack blend recipe](https://github.com/Latias94/prepose/blob/main/crates/prepose-bench/tests/integration/recipes.rs).
+
+## Know when scale can be omitted
+
+Check rest defaults and every incoming layer before omitting scale storage. Internally `ScaleFlag` either owns the unit-scale flag or borrows it. `LocalPoseMut::try_new_tracked` propagates changes to a caller-owned flag. Reuse that flag when rebuilding a read-only view. A scale-capable buffer with `all_scales_unit()` can still skip scale work.
+
+## Verify the hot path
+
+`cargo test -p prepose-bench --test zero_alloc` runs a dedicated counting allocator around parse, sampling, binding validation, blend and FK calls. Construction of owned buffers, offline cooking and the browser's typed array copies are outside that zero-allocation claim.

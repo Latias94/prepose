@@ -1,0 +1,215 @@
+---
+import '../styles/sandbox.css';
+const stats = [
+  ['bytes', 'Raw → .pclip', 'B'],
+  ['ratio', 'Compression', '×'],
+  ['max', 'Max error', 'mm'],
+  ['p99', 'P99 error', 'mm'],
+  ['rho', 'Normalized ρ', ''],
+  ['decode', 'WASM decode', 'µs/pose'],
+];
+const display = [
+  ['ghost', 'Reference ghost'],
+  ['bounds', 'BNDS sphere'],
+  ['heat', 'Error heatmap'],
+];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Live WASM sandbox · prepose</title>
+    <meta
+      name="description"
+      content="Cook and compare skeletal animation clips in your browser with prepose and WebAssembly."
+    />
+    <link rel="icon" href="/prepose/prepose-mark.svg" />
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="/prepose/">
+        <img width="32" height="32" src="/prepose/prepose-mark.svg" alt="" />
+        prepose
+      </a>
+      <h1>WASM sandbox</h1>
+      <span id="badge" role="status">
+        Loading…
+      </span>
+      <a href="/prepose/reference/sandbox/">Docs ↗</a>
+    </header>
+    <noscript>This sandbox needs JavaScript and WebAssembly.</noscript>
+    <div role="alert" id="failure" hidden>
+      Could not run the WASM sandbox. Check that the generated package is available and WebAssembly
+      is enabled. <a href="/prepose/reference/contributing/">Build instructions</a> ·{' '}
+      <a href="/prepose/sandbox/">Retry</a>
+    </div>
+    <div class="stats">
+      {stats.map(([id, label, unit]) => (
+        <div>
+          <span>{label}</span>
+          <strong id={id}>—</strong> <small>{unit}</small>
+        </div>
+      ))}
+    </div>
+    <main>
+      <aside>
+        <section>
+          <h2>Clip settings</h2>
+          <label>
+            Rig
+            <select id="rig">
+              <option>24-bone humanoid</option>
+              <option>65-bone full rig</option>
+              <option>128-bone crowd / cloth</option>
+              <option>Squash &amp; Stretch</option>
+            </select>
+          </label>
+          <label>
+            Precision
+            <select id="precision">
+              <option>Layered default</option>
+              <option>Ultra precision · 0.01 mm</option>
+              <option>Standard · 0.1 mm</option>
+              <option>Aggressive crowd · 1 mm</option>
+            </select>
+          </label>
+          <label class="row">
+            Frame stripping <input id="strip" type="checkbox" />
+          </label>
+          <label>
+            Scale inheritance
+            <select id="scale">
+              <option>FullAffine</option>
+              <option>IgnoreParentScale</option>
+            </select>
+          </label>
+        </section>
+        <section>
+          <h2>Pose layers</h2>
+          <label>
+            <span class="row">
+              Blend weight <output id="mixValue">0%</output>
+            </span>
+            <input id="mix" type="range" value="0" />
+            <small class="row">
+              Clip A <span>Clip B · +0.35 s</span>
+            </small>
+          </label>
+          <label>
+            <span class="row">
+              Additive twist <output id="twistValue">0%</output>
+            </span>
+            <input id="twist" type="range" min="-100" value="0" />
+          </label>
+        </section>
+        <section>
+          <h2>Display</h2>
+          {display.map(([id, label]) => (
+            <label class="row">
+              {label}
+              <input id={id} type="checkbox" checked={id === 'heat'} />
+            </label>
+          ))}
+        </section>
+        <section>
+          <h2>Scalar curves</h2>
+          {['Morph', 'Left IK', 'Right IK'].map((name, i) => (
+            <div class="bar">
+              {name}
+              <meter id={`curve${i}`} min="0" max="1" aria-label={name} value="0"></meter>
+              <output id={`weight${i}`}>0.00</output>
+            </div>
+          ))}
+        </section>
+        <section class="verify">
+          <button id="verify" disabled>
+            Verify WASM determinism
+          </button>
+          <output id="hash" role="status"></output>
+        </section>
+      </aside>
+      <div class="stage">
+        <div class="viewport">
+          <canvas
+            tabindex="0"
+            aria-label="Skeleton. Drag to orbit, scroll to zoom, select a joint or use the joint inspector."
+          ></canvas>
+          <div class="scene">
+            <b id="motion">Loading rig…</b>
+            <small id="metadata"></small>
+          </div>
+          <button id="reset" title="Reset camera" aria-label="Reset camera">
+            <svg
+              viewBox="0 0 24 24"
+              width="18"
+              height="18"
+              stroke="currentColor"
+              stroke-width="1.8"
+              fill="none"
+            >
+              <circle cx="12" cy="12" r="7" />
+              <path d="M12 1v6m0 10v6M1 12h6m10 0h6" />
+            </svg>
+          </button>
+          <div id="legend">
+            0 <i></i> <span id="limit"></span> mm
+          </div>
+          <div id="loading" role="status">
+            Mounting WebAssembly…
+          </div>
+          <div class="hint">Drag to orbit · Scroll to zoom · Select a joint</div>
+        </div>
+        <div class="transport">
+          <button id="play" aria-label="Pause" disabled>
+            <svg viewBox="0 0 16 16" height="16" width="16" fill="currentColor">
+              <path id="icon" d="M3 2h4v12H3zm7 0h4v12h-4z" />
+            </svg>
+          </button>
+          <output id="clock">0.000 / — s</output>
+          <input
+            type="range"
+            id="time"
+            min="0"
+            max="1"
+            step="0.0001"
+            value="0"
+            aria-label="Playback time"
+          />
+          <button id="jump" disabled title="Random Jump (Motion Matching)">
+            <svg
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              width="16"
+              height="16"
+            >
+              <path d="M1 5h3C9 5 10 15 15 15h3m-3-3 3 3-3 3M1 15h3c5 0 6-10 11-10h3m-3-3 3 3-3 3" />
+            </svg>
+            Random jump
+          </button>
+        </div>
+        <section class="inspector">
+          <div>
+            <h2 id="inspecting">Joint inspector · O(1)</h2>
+            <select id="joint" aria-label="Inspect joint"></select>
+          </div>
+          <div>
+            Clip A · Local XYZ (m)<output id="xyz">—</output>
+          </div>
+          <div>
+            Clip A · Rotation XYZW<output id="quat">—</output>
+          </div>
+          <div>
+            Blended error<output id="error">—</output>
+          </div>
+        </section>
+      </div>
+    </main>
+    <script>
+      import '../sandbox/app';
+    </script>
+  </body>
+</html>

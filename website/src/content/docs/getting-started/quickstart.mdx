@@ -1,0 +1,140 @@
+---
+title: Quickstart
+description: Compress a three-joint loop, sample it at 420 ms and export skinning matrices.
+---
+Use the [tool dependencies](../installation/) and paste the three blocks into one `main.rs`. This follows `recipe_quickstart_cook_sample_and_skin` in [the compile-checked recipes](https://github.com/Latias94/prepose/blob/main/crates/prepose-bench/tests/integration/recipes.rs). The trigonometry only generates offline source keys.
+
+## Bake a three-joint loop
+
+```rust
+use glam::{Affine3A, Mat4, Quat, Vec3};
+use prepose::{
+    ClipBinding, ClipView, LocalPose, ScaleInheritance, SkeletonView, Transform,
+    local_to_skinning_matrices, sample_time_from_seconds_f64,
+};
+use prepose_cook::{
+    BonePrecisionPreset, CookConfig, PrecisionOutcome, RawClip, RawJointTrack,
+    RawKeyframeTrack, RawSkeleton, cook,
+};
+
+fn main() {
+    // 1. Offline bake (in your asset pipeline / build tool using `prepose-cook`)
+    let skeleton = RawSkeleton {
+        parents: vec![prepose::NO_PARENT, 0, 1],
+        rest_pose: vec![
+            Transform::IDENTITY,
+            Transform::new(Vec3::Y * 0.5, Quat::IDENTITY, Vec3::ONE),
+            Transform::new(Vec3::Y * 0.5, Quat::IDENTITY, Vec3::ONE),
+        ],
+        ..Default::default()
+    };
+    let frames = 30;
+    let clip = RawClip {
+        sample_rate_num: 30,
+        sample_rate_den: 1,
+        looping: true,
+        joints: vec![
+            RawJointTrack::default(),
+            RawJointTrack {
+                rotation: Some(RawKeyframeTrack::Uniform(
+                    (0..frames)
+                        .map(|f| {
+                            let a = (f as f32 / frames as f32) * core::f32::consts::TAU;
+                            Quat::from_xyzw(
+                                0.0,
+                                0.0,
+                                (0.25 * a.sin()).sin(),
+                                (0.25 * a.sin()).cos(),
+                            )
+                        })
+                        .collect(),
+                )),
+                ..Default::default()
+            },
+            RawJointTrack::default(),
+        ],
+        ..Default::default()
+    };
+    let report = cook(
+        &skeleton,
+        &clip,
+        &CookConfig {
+            per_bone_precision: vec![(2, BonePrecisionPreset::PrecisionContact)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.precision_outcome, PrecisionOutcome::Certified);
+
+```
+
+## Sample at 420 ms
+
+Keep the bytes alive for the entire borrow. This example uses the same skeleton that produced the clip. When loading separate assets, use the target skeleton's independently computed hash.
+
+```rust
+    let view = ClipView::parse(&report.bytes).unwrap();
+    let rest_pose = LocalPose::from_transforms(&skeleton.rest_pose);
+    let sk = SkeletonView {
+        parents: &skeleton.parents,
+        rest_pose: rest_pose.as_ref(),
+        skeleton_hash: view.header().skeleton_hash,
+    };
+    let binding = ClipBinding::try_identity(&view, &sk).unwrap();
+
+    let t = sample_time_from_seconds_f64(view.header(), 0.42).unwrap();
+    let mut local = LocalPose::identity(3, false);
+    view.sample_pose(
+        t,
+        binding.as_ref(),
+        Some(rest_pose.as_ref()),
+        &mut local.as_mut(),
+    )
+    .unwrap();
+
+```
+
+## Check the skinning palette
+
+The third joint's model-space bind height is one metre. Its inverse must undo **both** half-metre offsets. An identity palette at rest catches an accidental local-space inverse.
+
+```rust
+    let inv_bind = [
+        Affine3A::IDENTITY,
+        Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+        Affine3A::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+    ];
+    let mut models = [Affine3A::IDENTITY; 3];
+    let mut skin_mats = [Mat4::IDENTITY; 3];
+    // Bind pose MUST yield exact identity skinning matrices!
+    local_to_skinning_matrices(
+        &sk,
+        rest_pose.as_ref(),
+        Affine3A::IDENTITY,
+        Affine3A::IDENTITY,
+        ScaleInheritance::FullAffine,
+        &inv_bind,
+        &mut models,
+        &mut skin_mats,
+    )
+    .unwrap();
+    for m in skin_mats {
+        assert_eq!(m, Mat4::IDENTITY);
+    }
+
+    local_to_skinning_matrices(
+        &sk,
+        local.as_ref(),
+        Affine3A::IDENTITY,
+        Affine3A::IDENTITY,
+        ScaleInheritance::FullAffine,
+        &inv_bind,
+        &mut models,
+        &mut skin_mats,
+    )
+    .unwrap();
+    assert!(skin_mats.iter().all(|m| m.is_finite()));
+}
+```
+
+The animated palette is ready for a mesh whose joint order matches the skeleton. For a subset or a different order, see [mapped skinning](../../concepts/scale-inheritance-and-dqs/).

@@ -1,0 +1,153 @@
+---
+// Three successive running poses, drawn back to front in a sagittal projection.
+const poses = [
+  [
+    [112, 207],
+    [137, 154],
+    [146, 125],
+    [161, 85],
+    [170, 55],
+    [91, 215],
+    [36, 189],
+    [207, 155],
+    [230, 103],
+    [170, 263],
+    [139, 341],
+    [178, 351],
+    [71, 278],
+    [14, 252],
+    [6, 288],
+  ],
+  [
+    [230, 210],
+    [248, 159],
+    [258, 121],
+    [272, 86],
+    [278, 55],
+    [199, 197],
+    [156, 164],
+    [322, 158],
+    [355, 114],
+    [277, 282],
+    [238, 363],
+    [281, 367],
+    [169, 267],
+    [93, 245],
+    [82, 285],
+  ],
+  [
+    [335, 186],
+    [353, 143],
+    [367, 109],
+    [380, 78],
+    [393, 44],
+    [301, 133],
+    [249, 185],
+    [436, 148],
+    [485, 99],
+    [426, 207],
+    [390, 302],
+    [428, 318],
+    [271, 266],
+    [175, 298],
+    [188, 343],
+  ],
+];
+const parents = [-1, 0, 1, 2, 3, 2, 5, 2, 7, 0, 9, 10, 0, 12, 13];
+---
+
+<svg
+  class="stride"
+  viewBox="0 0 570 430"
+  role="img"
+  aria-label="A running rig in three successive poses along a sample timeline"
+>
+  <defs>
+    <pattern id="ticks" width="12" height="12" patternUnits="userSpaceOnUse">
+      <path d="M0 0v12" stroke="currentColor" />
+    </pattern>
+    <linearGradient id="trace">
+      <stop stop-color="var(--violet)" stop-opacity="0" />
+      <stop offset="1" stop-color="var(--ice)" />
+    </linearGradient>
+    <radialGradient id="field">
+      <stop stop-color="var(--violet)" stop-opacity=".17" />
+      <stop offset="1" stop-color="var(--violet)" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <ellipse cx="310" cy="196" rx="260" ry="205" fill="url(#field)" />
+  <g fill="none" stroke="url(#trace)">
+    {Array.from({ length: 13 }, (_, i) => (
+      <path
+        d={`M0 ${184 + i * 6}C205 ${150 + i * 15} 370 ${304 - i * 21} 550 ${115 + i * 11}`}
+        opacity={i === 6 ? 0.8 : 0.18}
+      />
+    ))}
+    <path
+      d="M0 316Q164 331 267 263T534 278M30 95Q220 151 307 78T501 97"
+      stroke-dasharray="3 7"
+      opacity=".64"
+    />
+  </g>
+  {poses.map((pose, frame) => (
+    <g color={frame === 2 ? 'var(--ice)' : 'var(--violet)'} opacity={[0.24, 0.53, 1][frame]}>
+      <path
+        d={`M${pose[0][0]} 374V${pose[0][1]}`}
+        stroke="currentColor"
+        stroke-dasharray="3 6"
+        opacity=".6"
+      />
+      {pose.slice(1).map(([x, y], index) => {
+        const [a, b] = pose[parents[index + 1]],
+          length = Math.hypot(x - a, y - b),
+          r = Math.min(length * 0.14, 9);
+        return (
+          <g
+            transform={`translate(${a} ${b}) rotate(${(Math.atan2(y - b, x - a) * 180) / Math.PI})`}
+            stroke="currentColor"
+            stroke-width="1.65"
+          >
+            <path
+              d={`M0 0L${length * 0.27} ${-r} ${length} 0 ${length * 0.27} ${r}Z`}
+              fill="var(--sl-color-bg)"
+            />
+            <path d={`M0 0L${length * 0.27} ${-r} ${length} 0Z`} fill="currentColor" />
+          </g>
+        );
+      })}
+      {pose.map(([cx, cy], i) => (
+        <circle
+          cx={cx}
+          cy={cy}
+          r={i === 0 ? 8 : 5}
+          fill="var(--sl-color-bg)"
+          stroke="currentColor"
+          stroke-width="2.7"
+        />
+      ))}
+      <g
+        transform={`translate(${pose[4].join(' ')}) rotate(15)`}
+        stroke="currentColor"
+        stroke-width="2"
+      >
+        <path d="M-10 23 -23 -5 -10 -25 16 -25 26 -7 17 24Z" fill="var(--sl-color-bg)" />
+        <path d="M-23 -5 2 -8 16 -25M2 -8 -10 23M2 -8 24 -3 9 3Z" fill="currentColor" />
+      </g>
+    </g>
+  ))}
+  <g fill="var(--muted)" font-family="monospace" font-size="12" letter-spacing="1">
+    <path d="M20 382H535" stroke="currentColor" opacity=".55" />
+    <rect x="20" y="376" width="515" height="6" fill="url(#ticks)" />
+    {[112, 230, 335].map((x, i) => (
+      <g fill={i === 2 ? 'var(--ice)' : 'currentColor'}>
+        <path d={`M${x} 370l6 6-6 6-6-6Z`} />
+        <text x={x} y="405" text-anchor="middle">
+          0{i * 4 + 1}
+        </text>
+      </g>
+    ))}
+    <text x="535" y="405" text-anchor="end">
+      FRAME
+    </text>
+  </g>
+</svg>

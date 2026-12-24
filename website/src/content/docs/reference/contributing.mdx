@@ -1,0 +1,30 @@
+---
+title: Contributing
+description: Validate runtime, cooker and browser changes from a source checkout.
+---
+Use a recent stable Rust toolchain, `cargo-nextest` and the `wasm32-unknown-unknown` target. Keep new runtime kernels allocation-free and route floating-point operations through `prepose::math`. Add a minimal regression case for format changes, including malformed input and a real-decode round trip.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --all-features
+cargo check -p prepose --no-default-features
+cargo check -p prepose --no-default-features --features alloc
+cargo check -p prepose --target wasm32-unknown-unknown --no-default-features
+RUSTFLAGS="-C target-feature=+simd128" cargo check -p prepose --target wasm32-unknown-unknown --no-default-features
+```
+
+## Preview the documentation
+
+Use Python 3, a `wasm-bindgen-cli` matching `Cargo.lock`, and a Node.js version supported by Astro 7. Binaryen's `wasm-opt` is optional.
+
+```sh
+python3 -B scripts/build_wasm_sandbox.py --profile dist --out website/public/sandbox/pkg
+npm ci --prefix website --ignore-scripts
+npm run build --prefix website
+npm run preview --prefix website
+```
+
+Visit `/prepose/` on the preview server. Check both themes, the quickstart and the [sandbox](../../sandbox/). For a SIMD comparison, prefix the Python command with `RUSTFLAGS="-C target-feature=+simd128"` and append `--skip-opt` if your optimizer lacks SIMD support. Keep generated packages, site output and WASM binaries out of Git.
+
+Use small, redistributable fixtures with MIT, Apache, CC0 or compatible CMU terms. Include the test command and hardware context for performance claims in your [pull request](https://github.com/Latias94/prepose/pulls).

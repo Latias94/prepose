@@ -1,0 +1,59 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+import Hero from '@astrojs/starlight/components/Hero.astro';
+import Stride from './Stride.astro';
+const { id } = Astro.locals.starlightRoute.entry;
+---
+
+{id === '404' ? (
+  <Hero />
+) : (
+  <>
+    <div class="landing">
+      <div>
+        <div class="edition">
+          <span>v0.1.0</span> Rust 1.85+ <b>·</b> MIT OR Apache-2.0
+        </div>
+        <h1 id="_top" data-page-title>
+          prepose
+        </h1>
+        <p class="lead">Bit-exact skeletal animation for Rust.</p>
+        <p>
+          Compress once, then sample any joint at any time. A zero-copy, <code>#![no_std]</code>{' '}
+          frontend for character controllers, rollback and crowds.
+        </p>
+        <div class="launch">
+          <a class="start" href="/prepose/getting-started/installation/">
+            Get started <Icon name="right-arrow" />
+          </a>
+          <a href="/prepose/sandbox/">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+              <path d="M2 1v12l11-6Z" fill="currentColor" />
+            </svg>
+            Open live WASM sandbox
+          </a>
+        </div>
+      </div>
+      <Stride />
+    </div>
+    <div class="numbers">
+      {[
+        '36.5 ns|Single joint lookup',
+        '3.58 µs|Random pose seek',
+        '395.2 ns|Four-layer blend',
+        '0 B|Hot path allocation',
+      ].map((item) => {
+        const [value, label] = item.split('|');
+        return (
+          <div>
+            <strong>{value}</strong>
+            {label}
+          </div>
+        );
+      })}
+    </div>
+    <a class="conditions" href="/prepose/benchmarks/benchmarks/">
+      Apple Silicon · 65 joints · See benchmark conditions →
+    </a>
+  </>
+)}

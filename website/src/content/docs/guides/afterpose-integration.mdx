@@ -1,0 +1,31 @@
+---
+title: afterpose integration
+description: Hand local transforms and velocities to a downstream character solver.
+---
+Use [afterpose](https://latias94.github.io/afterpose/) for near-field characters that need inertialization, IK, foot planting or secondary motion. For a far crowd, sample and blend once, then use `local_to_model_lod` or export a [mapped palette](../../concepts/scale-inheritance-and-dqs/) directly.
+
+## Write into the receiving pose
+
+Both `Transform` ABIs use 48 bytes with 16-byte alignment. Translation starts at byte 0, rotation at 16 and scale at 32. The two `Vec3` fields each have a padding lane. They are distinct Rust types. An adapter can transfer fields safely with no staging buffer.
+
+```rust
+use glam::{Quat, Vec3};
+use prepose::PoseWriter;
+
+struct Sink<'a>(&'a mut [afterpose::Transform]);
+impl PoseWriter for Sink<'_> {
+    fn write_translation(&mut self, j: usize, t: Vec3) { self.0[j].translation = t; }
+    fn write_rotation(&mut self, j: usize, q: Quat) { self.0[j].rotation = q; }
+    fn write_scale(&mut self, j: usize, s: Vec3) { self.0[j].scale = s; }
+}
+
+pose.mutate_locals_all(|locals| {
+    blended.as_ref().write_to_writer(&mut Sink(locals));
+});
+```
+
+Match `glam` versions, parent ordering, coordinate conventions and joint counts. A single unblended clip can call `view.sample_pose_writer` with the sink directly. Use the receiving pose's mutation API so cached models become dirty. Set the character root from the controller and refresh models before spatial constraints read them.
+
+## Feed a transition
+
+At the cut, call `sample_with_velocity` for the incoming pose and parent-frame linear and angular velocities. Use `sample_smoothed_velocity` with a positive logical-frame radius when compression noise dominates. Save the outgoing solved pose and velocity in the same coordinate convention. Pass the differences to the host's inertialization stage, then solve procedural contacts. A derivative of an individual source clip omits changing layer weights and solver corrections. Estimate the outgoing velocity from solved history when those contributions matter.

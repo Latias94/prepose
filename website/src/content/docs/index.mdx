@@ -1,0 +1,36 @@
+---
+title: prepose
+description: Zero-copy, no_std, bit-exact skeletal animation frontend for Rust. Cook clips, sample any frame and blend poses without a playback cursor.
+template: splash
+tableOfContents: false
+hero:
+  title: prepose
+---
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+import Mermaid from '../../components/Mermaid.astro';
+
+## From source keys to a pose
+
+<Mermaid source={`flowchart LR
+  A[prepose-cook] --> B[pclip v0.1] --> C[prepose]
+  C --> D[afterpose]
+  C --> E[GPU palette]`} label="Bake once in a tool. At runtime, choose a solver or export skinning matrices directly." />
+
+<CardGrid>
+  <LinkCard title="Cook to a contact budget" description="Keep feet within 0.01 mm while allowing more compression on hair and cloth." href="./guides/cooking-and-precision/" />
+  <LinkCard title="Seek without a cursor" description="Resolve one joint with rank checkpoints and bit prefixes, even after frame stripping." href="./concepts/pclip-wire-format/" />
+  <LinkCard title="Blend across five backends" description="Use the same layer order and get the same bits on desktop, mobile and WebAssembly." href="./concepts/determinism-and-simd/" />
+  <LinkCard title="Drive the character" description="Accumulate root displacement across loops and sample morph and IK curves on the pose clock." href="./guides/root-motion-and-scalars/" />
+</CardGrid>
+
+## Measured compression
+
+The layered benchmark assigns different tolerances to contacts, limbs, sockets and cosmetic chains. A maximum normalized error below one means every measured shell stayed inside its budget.
+
+| Joints | Frames | Raw / packed | Max ρ | Real-decode result |
+| ---: | ---: | ---: | ---: | --- |
+| 24 | 75 | **5.37×** | 0.900 | Certified |
+| 65 | 120 | **11.03×** | 0.902 | Certified |
+| 128 | 64 | **13.69×** | 0.900 | Certified |
+
+[Read the benchmark setup](./benchmarks/benchmarks/) or [cook a different motion in the sandbox](./sandbox/).

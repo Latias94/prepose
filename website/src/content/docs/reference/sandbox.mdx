@@ -1,0 +1,19 @@
+---
+title: Live WASM sandbox
+description: Inspect a real cook, random access, pose blending and bit parity in a browser.
+---
+<a class="start" href="/prepose/sandbox/">Open live WASM sandbox →</a>
+
+The browser generates a rig, cooks a `.pclip` and mounts it locally. Changing the rig, precision, stripping policy or inheritance starts another cook. Playback and blending reuse the mounted clip.
+
+## Try three experiments
+
+1. Pause the 24-bone walk. Choose **Random jump** and select a joint. The inspector reads the unblended local translation and XYZW quaternion directly from clip A with `sample_joint`. Drag to orbit and scroll to zoom.
+2. Switch to the 128-bone cape and compare **Layered default** with **Aggressive crowd**. Turn on frame stripping and compare packed bytes. A full grid is possible when no candidate fits the tolerance.
+3. Pause **Squash & Stretch** near maximum stretch and change inheritance. Both the source and decoded poses run the selected FK. Blend B samples the same loop 0.35 seconds later. Signed twist applies a local additive or subtractive delta to the spine.
+
+## Interpret the overlays
+
+The heatmap measures the current distance between reference and decoded joint origins in millimetres after blending. The ghost can nearly coincide with the rig. The certificate measures shell errors across the whole source clip. `BNDS` shows clip A's segment sphere before blending. `BFSL` supplies the displayed hierarchy depth. The ground follows sampled root travel. Morph and IK bars sample section `[6]` at clip A time.
+
+The decode readout times repeated `sample_pose` calls with the browser clock. It excludes cooking, blending, FK and drawing. **Verify WASM determinism** compares BLAKE3 hashes over the selected bytes, skinning transforms, root and scalars at fixed times. Check the reported Auto backend. Portable builds may select Scalar4 for both passes. The [native golden test](../../concepts/determinism-and-simd/) uses a separate fixture.

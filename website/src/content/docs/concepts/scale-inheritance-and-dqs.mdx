@@ -1,0 +1,21 @@
+---
+title: Scale inheritance and DQS
+description: Choose FK semantics, compile LODs and export the right mesh palette.
+---
+Match `CookConfig::scale_inheritance` to the runtime FK call. A certificate only covers the transform convention used during measurement.
+
+## Compare parent scale
+
+`FullAffine` multiplies complete parent and local matrices. A rotated child under non-uniform scale can acquire shear. `IgnoreParentScale` follows Maya-style `segmentScaleCompensate`. The parent's local scale affects the immediate child offset, while child orientation uses the rigid parent frame and child axes carry their own scale.
+
+For a three-joint chain with two unit X offsets and a root stretched by two along X, the grandchild reaches X = 4 under full affine inheritance and X = 3 with compensation. Try the **Squash & Stretch** rig in the [sandbox](../../sandbox/) and pause near maximum stretch.
+
+## Select an LOD
+
+`CompiledLodMask::compile(parents, &[wrist])` includes the wrist and all ancestors in parent-first order. Compile once per rig and detail level. `local_to_model_lod` writes only active slots. Reading inactive slots can return transforms left over from a previous character.
+
+## Map the mesh palette
+
+Use `local_to_skinning_matrices_mapped` for `Mat4` or `local_to_skinning_affines_mapped` for `Affine3A`. For slot `i`, the result is `space_from_world * model[palette_bones[i]] * inverse_bind[i]`. Inverse binds follow **palette slot order**. Give FK a full-size scratch array even for a small palette. Verify identity at rest in mesh space.
+
+`local_to_dual_quats` exports a 32-byte `DualQuat` per slot and keeps quaternion signs through composition. It requires rigid locals, root, space conversion and inverse binds. Handle `UnsupportedScaleForDualQuat` by choosing a matrix palette for meshes with stretch, reflection or shear.

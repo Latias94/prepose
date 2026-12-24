@@ -1,0 +1,40 @@
+---
+interface Props {
+  source: string;
+  label: string;
+}
+const { source, label } = Astro.props;
+---
+
+<figure class="diagram">
+  <pre data-diagram>{source.trim()}</pre>
+  <figcaption>{label}</figcaption>
+</figure>
+<script>
+  const diagrams = Array.from(document.querySelectorAll('[data-diagram]'), (el) => ({
+    el,
+    source: el.textContent ?? '',
+  }));
+  const root = document.documentElement;
+  let version = 0;
+  async function draw() {
+    const token = ++version;
+    try {
+      const { default: mermaid } = await import('mermaid');
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        theme: root.dataset.theme === 'dark' ? 'dark' : 'neutral',
+        flowchart: { htmlLabels: false },
+      });
+      for (const [index, { el, source }] of diagrams.entries()) {
+        const { svg } = await mermaid.render(`flow-${token}-${index}`, source);
+        if (token === version) el.innerHTML = svg;
+      }
+    } catch {
+      for (const { el, source } of diagrams) el.textContent = source;
+    }
+  }
+  new MutationObserver(draw).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  draw();
+</script>

@@ -1,0 +1,27 @@
+---
+title: Installation
+description: Choose a Rust runtime and set up a separate compression tool.
+---
+Use Rust 1.85 or newer with edition 2024. Keep `prepose` in your game and `prepose-cook` in the tool that produces its assets. Both crates use the MIT OR Apache-2.0 license.
+
+## From the source checkout
+
+For a tool next to the `prepose` checkout, these path dependencies work before publication. Adjust the relative paths to match your workspace.
+
+```toml
+[dependencies]
+prepose = { path = "../prepose/crates/prepose" }
+prepose-cook = { path = "../prepose/crates/prepose-cook", default-features = false }
+glam = "0.34"
+```
+
+For a published v0.1 release, replace the two `path` entries with `version = "0.1"`. The default runtime includes owned pose buffers. See [Feature flags](../feature-flags/) for a stack-only build.
+
+## Verify the checkout
+
+```sh
+cargo check -p prepose --no-default-features
+cargo test -p prepose-bench --test integration recipe_quickstart
+```
+
+The second command needs Rust 1.89 or newer for the development harness. It runs the same bake and skinning checks as the [quickstart](../quickstart/). The library never loads model files. Your importer supplies parent indices and joint tracks in the same order.

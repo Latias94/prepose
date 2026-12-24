@@ -1,0 +1,32 @@
+---
+title: Determinism and SIMD
+description: Reproduce the same pose bits across five SIMD backends.
+---
+`Scalar4 == SSE2 == AVX2 == NEON == Wasm128` means bit equality for the same input bytes, sample times, weights, ordered layers and floating-point environment. Compression can still differ from the original source within its [error budget](../../guides/cooking-and-precision/).
+
+## Arithmetic contract
+
+`verim` isolates hardware intrinsics behind safe dispatch. `SimdMode::Auto` chooses an available backend. Four-wide implementations process an eight-lane block in two halves. AVX2 can process all eight together.
+
+- `prepose::math` orders quaternion dots as `((xx + yy) + (zz + ww))` and aligns hemispheres when the dot is strictly negative.
+- Runtime interpolation uses LERP or normalized LERP with exact division and square root. There are no transcendental functions, approximate reciprocal roots or fused multiply-adds in the kernels.
+- Validation excludes non-finite data and dangerous tiny input magnitudes. Normal small blend contributions must survive accumulation.
+
+## Configure workers
+
+```rust
+let _guard = prepose::DeterministicFpGuard::enter();
+// Evaluate all characters assigned to this worker for the current tick.
+```
+
+Enter once per simulation tick on each participating thread. Keep the guard alive through the work and let it restore the previous state on drop. Avoid changing floating-point state inside a joint loop. Replay layer order exactly because rounding depends on addition order.
+
+## Check the golden vector
+
+The [integration parity test](https://github.com/Latias94/prepose/blob/main/crates/prepose-bench/tests/integration/parity.rs) uses 65 joints, 64 frames and seed `0x5EED_C0DE`. Its BLAKE3 digest includes the cooked bytes and runtime outputs.
+
+```text
+72befe381ab287f9d8306f61bed6df93d973c4006d911ef72771130c875fc327
+```
+
+The [sandbox](../../sandbox/) hashes its own live rig with `Scalar4` and `Auto`. A portable WASM build can resolve both to Scalar4. Enable `+simd128` at compile time to compare distinct WASM backends. Changing the procedural rig or cook settings can change that digest.

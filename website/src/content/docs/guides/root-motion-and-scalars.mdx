@@ -1,0 +1,28 @@
+---
+title: Root motion and scalars
+description: Sample a shared clock and accumulate motion across any number of loop seams.
+---
+`SampleTime` contains a `u32` logical frame and a `u16` fraction in units of 1/65,536 frame. `RootTime` adds a signed `i32` cycle. At the end of a loop the wrapped pose can be identical to the start while the root has travelled metres.
+
+## Keep the cycle
+
+```rust
+use prepose::root_time_from_ticks;
+let from = root_time_from_ticks(view.header(), previous_tick, 60)?;
+let to = root_time_from_ticks(view.header(), current_tick, 60)?;
+let delta = view.sample_root_delta(from, to)?;
+let (position, orientation) = view.sample_root(to.time)?;
+view.sample_scalars(to.time, &mut weights)?;
+```
+
+This example assumes both optional sections exist. Check `has_root_motion()` and `has_scalar_curves()` before sampling. Use ticks for exact rational floor conversion. The `*_from_seconds_f64` helpers round to the nearest subframe with carry. Non-looping time clamps at the endpoints.
+
+For root trajectory `X`, let `R(t) = inverse(X(0)) * X(t)` and cycle displacement `C = inverse(X(0)) * X(N)`. The delta is `inverse(R(from)) * C^(to.cycle - from.cycle) * R(to)`. The runtime composes SE(3) in `f64` before narrowing. Apply the result in the starting root axes. Multiplying one translation by a cycle count would lose the turn on every lap.
+
+## Crossfade travel
+
+Feed per-layer deltas over the same real interval to `blend_root_motion`. `RootTranslationBlend::DirectionAndLength` combines direction separately from distance to preserve travel through turns. Nearly opposite directions fall back to linear vector blending when the weighted direction sum is too short. The default `cancel_eps` is `1e-4`. Apply the blended displacement once to the controller.
+
+## Drive morphs and IK
+
+Section `[6]` stores independent curves with `Linear`, `Step` or per-interval `Mixed` interpolation. Size the output slice to `scalar_track_count` and use the exact pose time. A blink can be linear while a foot lock uses STEP. Bind indices to semantic names in your asset metadata. `sample_scalars` returns `NoScalarCurves` for a clip without the section.

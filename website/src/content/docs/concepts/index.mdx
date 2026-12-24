@@ -1,0 +1,27 @@
+---
+title: Runtime overview
+description: Decide what lives in a shared asset, a character and a worker.
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+One mounted asset can serve many characters. Each request supplies an absolute time, a skeleton binding and a destination. No previous frame is needed.
+
+<Mermaid source={`flowchart LR
+  A[ClipView] --> S[Sample]
+  B[Time and binding] --> S
+  S --> P[Local pose]
+  P --> M[Blend]
+  M --> F[FK or solver]`} label="The character owns playback decisions. A worker supplies writable pose and model buffers." />
+
+## Ownership by lifetime
+
+| Lifetime | Keep | Reason |
+| --- | --- | --- |
+| Asset | Immutable bytes, [validated view](./pclip-wire-format/), rest pose | Share the compressed source and validate once. |
+| Rig and mesh | Track mapping, inverse binds, [LOD closure](./scale-inheritance-and-dqs/) | Resolve topology before entering the update loop. |
+| Character | Clock, transition state, last root time | Reconstruct exactly which samples a rollback needs. |
+| Worker | [Pose blocks and sums](./aosoa8-and-zero-alloc/), model scratch | Reuse memory across characters evaluated in sequence. |
+
+A joint lookup is O(1) in clip length and track count. A full pose visits its joints. Computing a foot's model position also needs its ancestors. Budget those three operations separately.
+
+For synchronized simulations, agree on ticks, layer order and [floating-point settings](./determinism-and-simd/) before comparing results.

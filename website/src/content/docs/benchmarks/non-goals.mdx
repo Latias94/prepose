@@ -1,0 +1,16 @@
+---
+title: Scope and non-goals
+description: Locate the boundary between prepose, the engine and downstream solvers.
+---
+The [scope contract](https://github.com/Latias94/prepose/blob/main/SCOPE.md) keeps the runtime portable across engines. `prepose` owns validation, stateless decode, blending, motion and curve sampling, fast FK and palette export. `prepose-cook` owns offline preprocessing, compression and certification.
+
+| Responsibility | Where it belongs |
+| --- | --- |
+| glTF, FBX, VRM and Collada parsing | A host importer supplies pure in-memory tracks and topology. |
+| Playback cursors, events, state machines, transition clocks, ECS and graphs | The game chooses times, weights and destinations. |
+| Hermite, Bézier and cubic evaluation | Resample in the asset pipeline before runtime. |
+| Motion matching search, inertialization, IK, look-at, planting and springs | A downstream system such as [afterpose](https://latias94.github.io/afterpose/). |
+| Serialization frameworks | Optional `serde` handles selected value types. `ClipView` reads its own wire format directly. |
+| Hardware intrinsics | The `verim` leaf isolates platform-specific operations. Both published crates forbid unsafe code. |
+
+GPU-friendly alignment and scheduling metadata let a host pool clips or design compute passes. The library leaves device selection, shader execution and draw submission to that host.

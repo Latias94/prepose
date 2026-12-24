@@ -1,0 +1,24 @@
+---
+title: Feature flags
+description: Configure prepose for a bare runtime, a heap-backed host or an offline compiler.
+---
+| Crate | Feature | Effect |
+| --- | --- | --- |
+| `prepose` | `std` (default) | Enables `alloc`, `glam/std` and `verim/std`. |
+| `prepose` | `alloc` | Adds `LocalPose`, `PoseAccumulator`, `AdditivePose`, owned mapped bindings and LOD compilation. |
+| `prepose` | `bytemuck` | Enables supported POD conversions and `glam/bytemuck`. |
+| `prepose` | `serde` | Derives serialization for selected values and enables `glam/serde`. The wire reader always borrows bytes. |
+| `prepose-cook` | `rayon` (default) | Allows parallel offline work with byte-identical serial output. Disable for single-threaded WASM. |
+
+## Build without a heap
+
+```toml
+[dependencies]
+prepose = { version = "0.1", default-features = false }
+```
+
+Add `features = ["alloc"]` if the platform supplies an allocator without `std`. Cargo unifies features across normal dependencies. A tool linking the cooker will enable the standard library for the runtime in that build. Check the game target separately.
+
+## Keep native glam SIMD
+
+The workspace uses `glam` 0.34 with defaults disabled and `nostd-libm` enabled. That fallback supports `no_std` without forcing `glam/libm` on hosts using `std`. An unrelated dependency can still opt into `libm` explicitly. Inspect the combined graph with `cargo tree -e features -i glam`.

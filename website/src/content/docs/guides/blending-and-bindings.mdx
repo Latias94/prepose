@@ -1,0 +1,37 @@
+---
+title: Blending and bindings
+description: Bind partial tracks and combine absolute, additive and subtractive layers.
+---
+Use `ClipBinding::try_identity(&view, &skeleton)` for equal counts in matching order. Supply the target's real hash for bind-pose defaults. A reordered or partial clip needs `ClipBinding::try_mapped` with a unique target joint for each source track.
+
+```rust
+use prepose::{ClipBinding, MissingJointPolicy};
+let overlay = ClipBinding::try_mapped(
+    &view, &skeleton, &[7, 8, 9], MissingJointPolicy::ZeroWeightMask,
+)?;
+```
+
+Here the clip contains three tracks. Target joint 8 receives source track 1. The mapping does no axis conversion or retargeting. For stack storage, construct `ClipBindingRef::Mapped` and call `validate_binding_ref` during setup.
+
+## Handle missing joints
+
+| `MissingJointPolicy` | Effect on an unmapped target |
+| --- | --- |
+| `FillRest` | Writes rest and includes the joint at full coverage. |
+| `ZeroWeightMask` | Excludes it from the overlay with zero coverage. |
+| `IdentityAdditive` | Writes the neutral additive delta with zero coverage. |
+| `Preserve` | Keeps the existing destination value. Initialize it first. |
+
+Pass the mapped binding's `coverage_mask` to `BlendLayer` alongside any artistic `joint_mask`. Otherwise the overlay may dilute the base layer on joints it never animated.
+
+## Stream or batch
+
+`PoseBlender::blend_layers` resets the accumulator, adds each layer in order and finalizes. When memory is tight, call `begin`, sample a layer into a reusable pose, call `accumulate_layer`, then repeat and `finalize`. Keep the order stable across peers.
+
+The default completion threshold is 0.1. A joint with total weight 0.04 receives 0.06 of rest weight before normalization. With threshold 1.0, a single layer at 0.4 fades against 0.6 of rest. Keep accumulator scale storage when any contributor needs scale.
+
+## Apply deltas after the base
+
+`apply_additive_local` right-multiplies a weighted rotation delta. An identity additive transform has zero translation, identity rotation and unit scale. Use a negative weight for subtraction, with invertible scale deltas. `clamp_additive_weight` limits effective weights to the signed unit interval.
+
+`apply_additive_mesh_space` changes rotations in model axes, then recovers locals relative to updated parents. Translation and scale stay in local axes. Provide one scratch quaternion per joint. Use it for an aim correction whose axis must stay fixed as the spine turns.
