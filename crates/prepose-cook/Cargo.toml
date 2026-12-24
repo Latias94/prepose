@@ -1,0 +1,30 @@
+[package]
+name = "prepose-cook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/prepose-cook"
+description = "Offline skeletal animation compressor and normalized V2 bit-rate optimizer targeting the pclip v0.1 binary format."
+keywords = ["animation", "compression", "skeletal", "acl", "gamedev"]
+categories = ["game-development", "compression", "mathematics"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["rayon"]
+rayon = ["dep:rayon"]
+
+[dependencies]
+prepose = { workspace = true, features = ["std"] }
+glam = { workspace = true, features = ["std"] }
+rayon = { workspace = true, optional = true }
+
+[lints]
+workspace = true

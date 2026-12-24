@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/prepose",
+    "crates/prepose-cook",
+    "crates/prepose-bench",
+]
+exclude = [
+    "crates/verim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+authors = ["Latias94"]
+repository = "https://github.com/Latias94/prepose"
+homepage = "https://latias94.github.io/prepose/"
+keywords = ["animation", "compression", "skeletal", "simd", "gamedev"]
+categories = ["game-development", "compression", "mathematics", "no-std"]
+
+[workspace.dependencies]
+prepose = { version = "0.1.0", path = "crates/prepose", default-features = false }
+prepose-cook = { version = "0.1.0", path = "crates/prepose-cook", default-features = false }
+# Temporary local mirror of verim 0.1.0 (zero API modifications; swap to crates.io upon release).
+verim = { version = "0.1.0", path = "crates/verim", default-features = false }
+glam = { version = "0.34", default-features = false, features = ["nostd-libm"] }
+bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
+serde = { version = "1", default-features = false, features = ["derive"] }
+rayon = "1.11"
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+criterion = { version = "0.8", default-features = false, features = ["plotters", "cargo_bench_support"] }
+proptest = "1.12"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+std_instead_of_core = "warn"
+alloc_instead_of_core = "warn"
+disallowed_methods = "deny"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

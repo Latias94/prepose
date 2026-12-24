@@ -1,0 +1,22 @@
+[package]
+name = "prepose-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.89"
+publish = false
+description = "Cross-crate integration tests, 5-backend BLAKE3 parity checks, zero-alloc gates, fuzz tests, and Criterion benchmarks for prepose."
+
+[dependencies]
+prepose = { workspace = true, features = ["std", "bytemuck", "serde"] }
+prepose-cook = { workspace = true, features = ["rayon"] }
+glam = { workspace = true, features = ["std"] }
+verim = { workspace = true, features = ["std"] }
+blake3.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
