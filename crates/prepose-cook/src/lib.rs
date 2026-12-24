@@ -296,7 +296,16 @@ mod tests {
         clip.joints[0].rotation = Some(Uniform(vec![Quat::IDENTITY, -x, Quat::IDENTITY, -x]));
         cfg.segment_shift = None;
         let b = certified(&sk, &clip, &cfg).bytes;
-        assert_eq!(b[4 * word(&b, word(&b, 22) + 3)], format::WIDTH_QUAT_F32);
+        let view = prepose::ClipView::parse(&b).unwrap();
+        let mid = view
+            .sample_joint(prepose::SampleTime::new(0, 32_768), 0, None)
+            .unwrap();
+        assert!(mid.rotation.x < -0.7 && mid.rotation.w > 0.7);
+        // With strictly negative dropped W, Drop-Largest flips sign, forcing WIDTH_QUAT_F32.
+        let neg_w = math::quat_safe_norm(Quat::from_xyzw(0.0, 0.0, 0.0, -1.0), Quat::IDENTITY);
+        clip.joints[0].rotation = Some(Uniform(vec![Quat::IDENTITY, -x, neg_w, x]));
+        let b2 = certified(&sk, &clip, &cfg).bytes;
+        assert_eq!(b2[4 * word(&b2, word(&b2, 22) + 3)], format::WIDTH_QUAT_F32);
     }
     #[test]
     fn floors_negative_zero_nonuniform_scale_and_additive_flags() {
@@ -751,7 +760,8 @@ mod tests {
             clip.root_motion = Some(root_track(positions, cycle));
             assert_eq!(word(&certified(&sk, &clip, &cfg).bytes, 6), n);
         }
-        clip.root_motion = Some(root_track(vec![2e38, 2e38], Some(2e38)));
+        // Seam midpoint is 3.7e38 > f32::MAX, so even binary64 interpolation overflows on narrow.
+        clip.root_motion = Some(root_track(vec![2e38, 2e38], Some(3.4e38)));
         assert!(matches!(cook(&sk, &clip, &cfg), Err(CookError::Overflow)));
         // STEP avoids seam composition, but inverting this cycle still overflows.
         let mut root = root_track(vec![0., 0.], None);

@@ -2,12 +2,13 @@
 
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use prepose::{
-    AdditivePose, BlendLayer, BlendModeConfig, ClipBindingRef, ClipView, DualQuat, LocalPose,
-    PoseAccumulator, PoseBlender, RootTime, RootTranslationBlend, SampleTime, ScaleInheritance,
-    SimdMode, SkeletonView, blend_root_motion, local_to_dual_quats, local_to_skinning_matrices,
+    AdditivePose, BlendLayer, BlendModeConfig, ClipBindingRef, ClipView, DualQuat, JointVelocity,
+    LocalPose, PoseAccumulator, PoseBlender, RootTime, RootTranslationBlend, SampleTime,
+    ScaleInheritance, SimdLevel, SimdMode, SkeletonView, blend_root_motion, local_to_dual_quats,
+    local_to_skinning_matrices,
 };
 use prepose_bench::{
-    cook_fixture, hash_dual_quats, hash_local_pose, hash_mat4s, hash_root_delta,
+    cook_fixture, hash_dual_quats, hash_local_pose, hash_mat4s, hash_root_delta, hash_velocities,
     make_humanoid_fixture,
 };
 
@@ -24,7 +25,6 @@ fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
     };
 
     let mut hasher = blake3::Hasher::new();
-    // Also hash the cooked container bytes themselves (cross-OS cooker determinism!)
     hasher.update(&report.bytes);
 
     let mut p0 = LocalPose::identity(65, true);
@@ -32,14 +32,29 @@ fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
     let mut p2 = LocalPose::identity(65, true);
     let mut out = LocalPose::identity(65, true);
     let mut acc = PoseAccumulator::new(65, true);
+    let mut vels = vec![JointVelocity::ZERO; 65];
 
-    clip.sample_pose(
+    clip.sample_with_velocity(
         SampleTime::new(5, 12_345),
         binding,
         Some(rest_pose.as_ref()),
         &mut p0.as_mut(),
+        vels.as_mut_slice(),
     )
     .unwrap();
+    hash_local_pose(&mut hasher, p0.as_ref());
+    hash_velocities(&mut hasher, &vels);
+
+    clip.sample_smoothed_velocity(
+        SampleTime::new(23, 45_678),
+        2,
+        binding,
+        Some(rest_pose.as_ref()),
+        vels.as_mut_slice(),
+    )
+    .unwrap();
+    hash_velocities(&mut hasher, &vels);
+
     clip.sample_pose(
         SampleTime::new(23, 45_678),
         binding,
@@ -92,7 +107,7 @@ fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
     .unwrap();
     hash_local_pose(&mut hasher, out.as_ref());
 
-    // Local additive + subtractive + mesh-space additive
+    // Hash every intermediate additive/subtractive/mesh-space stage independently
     let mut add = AdditivePose::identity(65, true);
     clip.sample_pose(
         SampleTime::new(11, 8_192),
@@ -110,8 +125,12 @@ fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
         &cfg,
     )
     .unwrap();
+    hash_local_pose(&mut hasher, out.as_ref());
+
     PoseBlender::apply_additive_local(&mut out.as_mut(), add.as_ref(), -0.15, None, None, &cfg)
         .unwrap();
+    hash_local_pose(&mut hasher, out.as_ref());
+
     let mut rot_scratch = vec![Quat::IDENTITY; 65];
     PoseBlender::apply_additive_mesh_space(
         &sk,
@@ -182,7 +201,7 @@ fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
     .unwrap();
     hash_dual_quats(&mut hasher, &dqs);
 
-    // Root motion + scalars
+    // Root motion (forward, backward, multi-cycle) + scalars
     let rm0 = clip
         .sample_root_delta(
             RootTime::new(-2, SampleTime::new(3, 1024)),
@@ -190,7 +209,7 @@ fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
         )
         .unwrap();
     let rm1 = clip
-        .sample_root_delta(RootTime::ZERO, RootTime::new(0, SampleTime::new(20, 0)))
+        .sample_root_delta(RootTime::new(2, SampleTime::new(20, 0)), RootTime::ZERO)
         .unwrap();
     hash_root_delta(
         &mut hasher,
@@ -207,13 +226,25 @@ fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
 }
 
 /// Cross-OS, cross-ISA 5-backend bit-exact golden BLAKE3 digest covering:
-/// cooker bytes (`prepose-cook`) + decode + 3-layer masked blend + local/subtractive/mesh-space
-/// additive + `FullAffine` & `IgnoreParentScale` skinning + rigid `DualQuat` + root motion + scalars.
+/// cooker bytes + decode + analytic & smoothed velocity + 3-layer masked blend +
+/// intermediate local/subtractive/mesh-space additive + `FullAffine` & `IgnoreParentScale`
+/// skinning + rigid `DualQuat` + forward/backward multi-cycle SE(3) root motion + scalars.
 const GOLDEN_PIPELINE_BLAKE3: &str =
-    "8c01e9d2bb94c1e9fe7f715346d13d070e4a96e88d2ef75c60a94c91b67b2cdb";
+    "72befe381ab287f9d8306f61bed6df93d973c4006d911ef72771130c875fc327";
 
 #[test]
 fn bit_exact_blake3_parity_across_all_available_simd_modes() {
+    let scalar_level = SimdLevel::resolve(SimdMode::Scalar4);
+    let wide4_level = SimdLevel::resolve(SimdMode::Wide4);
+    let auto_level = SimdLevel::resolve(SimdMode::Auto);
+    assert_eq!(scalar_level, SimdLevel::Scalar4);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    assert_eq!(wide4_level, SimdLevel::Neon);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    assert_eq!(wide4_level, SimdLevel::Sse2);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    assert_eq!(wide4_level, SimdLevel::Wasm128);
+
     let scalar_hash = compute_pipeline_digest(SimdMode::Scalar4);
     let wide4_hash = compute_pipeline_digest(SimdMode::Wide4);
     let auto_hash = compute_pipeline_digest(SimdMode::Auto);
@@ -225,19 +256,16 @@ fn bit_exact_blake3_parity_across_all_available_simd_modes() {
     );
     assert_eq!(
         scalar_hash, wide4_hash,
-        "Scalar4 vs Wide4 diverged: {scalar_hash} != {wide4_hash}"
+        "Scalar4 ({scalar_level:?}) vs Wide4 ({wide4_level:?}) diverged"
     );
     assert_eq!(
         scalar_hash, auto_hash,
-        "Scalar4 vs Auto diverged: {scalar_hash} != {auto_hash}"
+        "Scalar4 ({scalar_level:?}) vs Auto ({auto_level:?}) diverged"
     );
 
     #[cfg(target_arch = "x86_64")]
     {
         let avx2_hash = compute_pipeline_digest(SimdMode::Avx2);
-        assert_eq!(
-            scalar_hash, avx2_hash,
-            "Scalar4 vs Avx2 diverged: {scalar_hash} != {avx2_hash}"
-        );
+        assert_eq!(scalar_hash, avx2_hash, "Scalar4 vs Avx2 diverged");
     }
 }

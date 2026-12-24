@@ -82,10 +82,30 @@ fn recipe_quickstart_cook_sample_and_skin() {
     )
     .unwrap();
 
-    // 3. Fast-path LOD skinning matrix export
-    let inv_bind = [Affine3A::IDENTITY; 3];
+    // 3. Fast-path LOD skinning matrix export using true model-space inverse bind matrices
+    let inv_bind = [
+        Affine3A::IDENTITY,
+        Affine3A::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+        Affine3A::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+    ];
     let mut models = [Affine3A::IDENTITY; 3];
     let mut skin_mats = [Mat4::IDENTITY; 3];
+    // Bind pose MUST yield exact identity skinning matrices!
+    local_to_skinning_matrices(
+        &sk,
+        rest_pose.as_ref(),
+        Affine3A::IDENTITY,
+        Affine3A::IDENTITY,
+        ScaleInheritance::FullAffine,
+        &inv_bind,
+        &mut models,
+        &mut skin_mats,
+    )
+    .unwrap();
+    for m in skin_mats {
+        assert_eq!(m, Mat4::IDENTITY);
+    }
+
     local_to_skinning_matrices(
         &sk,
         local.as_ref(),

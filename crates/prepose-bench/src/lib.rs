@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 use glam::{Affine3A, Mat4, Quat, Vec3};
-use prepose::{DualQuat, LocalPoseRef, NO_PARENT, RootMotionDelta, Transform, math};
+use prepose::{DualQuat, JointVelocity, LocalPoseRef, NO_PARENT, RootMotionDelta, Transform, math};
 use prepose_cook::{
-    BonePrecisionPreset, CookConfig, CookReport, RawClip, RawJointTrack, RawKeyframeTrack,
-    RawRootMotion, RawScalarTrack, RawSkeleton, cook,
+    BonePrecisionPreset, CookConfig, CookReport, PrecisionOutcome, RawClip, RawJointTrack,
+    RawKeyframeTrack, RawRootMotion, RawScalarTrack, RawSkeleton, cook,
 };
 
 /// Canonical procedural humanoid fixture bundle with layered precision presets, root motion,
@@ -373,9 +373,17 @@ pub fn make_humanoid_fixture(
     }
 }
 
-/// Cook a [`HumanoidFixture`] and assert certification.
+/// Cook a [`HumanoidFixture`] and assert [`PrecisionOutcome::Certified`].
 pub fn cook_fixture(fixture: &HumanoidFixture) -> CookReport {
-    cook(&fixture.skeleton, &fixture.clip, &fixture.config).expect("fixture cook should succeed")
+    let report = cook(&fixture.skeleton, &fixture.clip, &fixture.config)
+        .expect("fixture cook should succeed");
+    assert_eq!(
+        report.precision_outcome,
+        PrecisionOutcome::Certified,
+        "fixture exceeded precision budget: ratio={}",
+        report.max_normalized_error_ratio
+    );
+    report
 }
 
 /// Pure polynomial `C^1` smooth periodic wave (period 1.0, range `[-1, 1]`, zero host `libm`).
@@ -462,6 +470,25 @@ pub fn hash_root_delta(hasher: &mut blake3::Hasher, delta: RootMotionDelta) {
     for v in delta.rotation.to_array() {
         hasher.update(&v.to_le_bytes());
     }
+}
+
+/// Feed every bit of a [`JointVelocity`] slice into a BLAKE3 hasher.
+pub fn hash_velocities(hasher: &mut blake3::Hasher, vels: &[JointVelocity]) {
+    for v in vels {
+        for x in v.linear.to_array() {
+            hasher.update(&x.to_le_bytes());
+        }
+        for x in v.angular.to_array() {
+            hasher.update(&x.to_le_bytes());
+        }
+    }
+}
+
+/// Bit-exact equality helper for [`Transform`] (catches `+0.0` vs `-0.0` drift).
+pub fn transform_bits_eq(a: Transform, b: Transform) -> bool {
+    a.translation.to_array().map(f32::to_bits) == b.translation.to_array().map(f32::to_bits)
+        && a.rotation.to_array().map(f32::to_bits) == b.rotation.to_array().map(f32::to_bits)
+        && a.scale.to_array().map(f32::to_bits) == b.scale.to_array().map(f32::to_bits)
 }
 
 /// Read `PROPTEST_CASES` from environment with a fast local default (`48`).

@@ -10,7 +10,7 @@ use prepose::{
 use prepose_bench::{cook_fixture, make_humanoid_fixture, proptest_cases};
 use proptest::prelude::*;
 
-fn exercise_parsed_clip(clip: &ClipView<'_>) {
+fn exercise_parsed_clip(clip: &ClipView<'_>, extra_time: SampleTime) {
     let h = clip.header();
     let j = h.joint_count as usize;
     let s = h.scalar_track_count as usize;
@@ -25,6 +25,8 @@ fn exercise_parsed_clip(clip: &ClipView<'_>) {
     for time in [
         SampleTime::ZERO,
         SampleTime::new(0, 32_768),
+        extra_time,
+        SampleTime::new(h.logical_frames / 2, 16_384),
         SampleTime::new(h.logical_frames.saturating_sub(1), 65_535),
         SampleTime::new(u32::MAX, u16::MAX),
     ] {
@@ -54,6 +56,17 @@ fn exercise_parsed_clip(clip: &ClipView<'_>) {
             )
             .is_ok()
         {
+            for idx in 0..j {
+                assert!(pose.as_ref().transform(idx).is_finite());
+            }
+            for v in &vels {
+                assert!(v.linear.is_finite() && v.angular.is_finite());
+            }
+        }
+        if clip
+            .sample_smoothed_velocity(time, 2, binding, Some(rest.as_ref()), vels.as_mut_slice())
+            .is_ok()
+        {
             for v in &vels {
                 assert!(v.linear.is_finite() && v.angular.is_finite());
             }
@@ -64,8 +77,13 @@ fn exercise_parsed_clip(clip: &ClipView<'_>) {
         if let Ok(d) = clip.sample_root_delta(RootTime::new(-2, time), RootTime::new(3, time)) {
             assert!(d.translation.is_finite() && d.rotation.is_finite());
         }
-        if s > 0 && clip.sample_scalars(time, &mut scalars).is_ok() {
-            assert!(scalars.iter().all(|v| v.is_finite()));
+        if s > 0 {
+            if clip.sample_scalars(time, &mut scalars).is_ok() {
+                assert!(scalars.iter().all(|v| v.is_finite()));
+            }
+            if let Ok(v) = clip.sample_scalar(time, s - 1) {
+                assert!(v.is_finite());
+            }
         }
     }
     if h.segment_count > 0 {
@@ -94,7 +112,7 @@ fn fuzz_arbitrary_untrusted_bytes_never_panic() {
     runner
         .run(&prop::collection::vec(any::<u8>(), 0..2048), |buf| {
             if let Ok(clip) = ClipView::parse_with_limits(&buf, limits) {
-                exercise_parsed_clip(&clip);
+                exercise_parsed_clip(&clip, SampleTime::new(7, 12_345));
             }
             Ok(())
         })
@@ -118,9 +136,11 @@ fn fuzz_mutated_valid_pclip_never_panics_or_leaks_nan() {
         prop::collection::vec((0..valid_bytes.len(), any::<u8>()), 1..8),
         0..=4_usize,
         any::<bool>(),
+        0..40_u32,
+        any::<u16>(),
     );
     runner
-        .run(&strategy, |(edits, pad_prefix, truncate)| {
+        .run(&strategy, |(edits, pad_prefix, truncate, frame, frac)| {
             let mut buf = vec![0xEE_u8; pad_prefix];
             buf.extend_from_slice(&valid_bytes);
             for (pos, val) in edits {
@@ -131,12 +151,13 @@ fn fuzz_mutated_valid_pclip_never_panics_or_leaks_nan() {
             } else {
                 &buf[pad_prefix..]
             };
+            let t = SampleTime::new(frame, frac);
             // Both checksum-verified and checksum-skipped untrusted parses must be safe
             if let Ok(clip) = ClipView::parse(slice) {
-                exercise_parsed_clip(&clip);
+                exercise_parsed_clip(&clip, t);
             }
             if let Ok(clip) = ClipView::parse_with_limits(slice, limits_no_crc) {
-                exercise_parsed_clip(&clip);
+                exercise_parsed_clip(&clip, t);
             }
             Ok(())
         })
@@ -158,9 +179,17 @@ fn fuzz_extreme_time_conversions_never_panic() {
         .run(
             &(any::<u64>(), any::<u64>(), any::<f64>()),
             |(tick, tps, secs)| {
-                let _ = sample_time_from_ticks(header, tick, tps);
-                let _ = sample_time_from_seconds_f64(header, secs);
-                let _ = root_time_from_seconds_f64(header, secs);
+                if let Ok(st) = sample_time_from_ticks(header, tick, tps) {
+                    let tf = clip.sample_joint(st, 0, Some(Transform::IDENTITY)).unwrap();
+                    assert!(tf.is_finite());
+                }
+                if let Ok(st) = sample_time_from_seconds_f64(header, secs) {
+                    let tf = clip.sample_joint(st, 0, Some(Transform::IDENTITY)).unwrap();
+                    assert!(tf.is_finite());
+                }
+                if let Ok(rt) = root_time_from_seconds_f64(header, secs) {
+                    let _ = clip.sample_root_delta(RootTime::ZERO, rt);
+                }
                 Ok(())
             },
         )

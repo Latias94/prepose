@@ -1,8 +1,8 @@
 //! Strict zero-allocation gate for every `prepose` runtime hot path.
 //!
 //! Runs in its own test binary with a counting `#[global_allocator]` so any accidental `Vec`/`Box`
-//! allocation inside `parse`, `sample_*`, `PoseBlender`, `validate_binding_ref`, or `local_to_*`
-//! fails immediately.
+//! allocation inside `parse`, `sample_*`, `PoseBlender` (including scale promotion & negative
+//! additive preflight), `validate_binding_ref`, or `local_to_*` fails immediately.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -87,8 +87,9 @@ impl PoseWriter for SliceWriter<'_> {
 #[test]
 fn all_runtime_hot_paths_perform_zero_heap_allocations() {
     let fixture = make_humanoid_fixture(65, 96, 0x1234_5678, false);
-    let report = cook_fixture(&fixture);
-    let bytes = report.bytes;
+    let scaled_fixture = make_humanoid_fixture(65, 64, 0x5678_1234, true);
+    let bytes = cook_fixture(&fixture).bytes;
+    let scaled_bytes = cook_fixture(&scaled_fixture).bytes;
     let rest_pose = LocalPose::from_transforms(&fixture.skeleton.rest_pose);
     let sk = SkeletonView {
         parents: &fixture.skeleton.parents,
@@ -96,8 +97,8 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
         skeleton_hash: ClipView::parse(&bytes).unwrap().header().skeleton_hash,
     };
 
-    // Pre-allocate all caller-owned scratch buffers outside the zero-alloc region
     let clip_pre = ClipView::parse(&bytes).unwrap();
+    let scaled_clip = ClipView::parse(&scaled_bytes).unwrap();
     let id_binding = ClipBinding::try_identity(&clip_pre, &sk).unwrap();
     let mapped_indices: Vec<u16> = (0..65).rev().collect();
     let mapped_binding = ClipBinding::try_mapped(
@@ -111,8 +112,17 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
 
     let mut pose_a = LocalPose::identity(65, true);
     let mut pose_b = LocalPose::identity(65, true);
+    let mut pose_scaled = LocalPose::identity(65, true);
     let mut pose_out = LocalPose::identity(65, true);
-    let additive = AdditivePose::identity(65, true);
+    let mut additive = AdditivePose::identity(65, true);
+    scaled_clip
+        .sample_pose(
+            SampleTime::new(7, 0),
+            ClipBindingRef::Identity { joint_count: 65 },
+            Some(rest_pose.as_ref()),
+            &mut additive.as_mut(),
+        )
+        .unwrap();
     let mut acc = PoseAccumulator::new(65, true);
     let mut aos_out = vec![Transform::IDENTITY; 65];
     let mut vel_out = vec![JointVelocity::ZERO; 65];
@@ -127,9 +137,10 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
     let joint_mask = vec![0.8_f32; 65];
     let blend_cfg = BlendModeConfig::default();
 
-    // Stack-backed no_alloc buffers
     let mut stack_tr = [TrBlock8::IDENTITY; 9];
     let mut stack_scale = [ScaleBlock8::IDENTITY; 9];
+    let mut stack_out_tr = [TrBlock8::IDENTITY; 9];
+    let mut stack_out_scale = [ScaleBlock8::IDENTITY; 9];
     let mut stack_w = [[0.0_f32; 8]; 9];
     let mut stack_meta = AccumulatorMeta::default();
     let mut stack_unit = true;
@@ -140,6 +151,15 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
     assert_zero_alloc("ClipView::parse", || ClipView::parse(&bytes).unwrap());
 
     let clip = ClipView::parse(&bytes).unwrap();
+    scaled_clip
+        .sample_pose(
+            t0,
+            ClipBindingRef::Identity { joint_count: 65 },
+            Some(rest_pose.as_ref()),
+            &mut pose_scaled.as_mut(),
+        )
+        .unwrap();
+
     assert_zero_alloc("validate_binding_ref", || {
         validate_binding_ref(&clip, &sk, id_binding.as_ref()).unwrap();
         validate_binding_ref(&clip, &sk, mapped_binding.as_ref()).unwrap();
@@ -229,84 +249,117 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
         let _ = clip.sample_scalar(t0, 4).unwrap();
     });
 
-    assert_zero_alloc("PoseBlender streaming + additive + root blend", || {
-        let mut acc_mut = acc.as_mut();
-        PoseBlender::begin(&mut acc_mut);
-        PoseBlender::accumulate_layer(
-            &mut acc_mut,
-            BlendLayer {
-                pose: pose_a.as_ref(),
-                weight: 0.65,
-                joint_mask: None,
-                coverage_mask: None,
-            },
-            blend_cfg.simd_mode,
-        )
-        .unwrap();
-        PoseBlender::accumulate_layer(
-            &mut acc_mut,
-            BlendLayer {
-                pose: pose_b.as_ref(),
-                weight: 0.35,
-                joint_mask: Some(&joint_mask),
-                coverage_mask: None,
-            },
-            blend_cfg.simd_mode,
-        )
-        .unwrap();
-        PoseBlender::finalize(
-            &acc_mut,
-            rest_pose.as_ref(),
-            &blend_cfg,
-            &mut pose_out.as_mut(),
-        )
-        .unwrap();
+    assert_zero_alloc(
+        "PoseBlender scale promotion + negative additive + full stack accumulator + root blend",
+        || {
+            let layers = [
+                BlendLayer {
+                    pose: pose_a.as_ref(),
+                    weight: 0.65,
+                    joint_mask: None,
+                    coverage_mask: None,
+                },
+                BlendLayer {
+                    pose: pose_scaled.as_ref(),
+                    weight: 0.35,
+                    joint_mask: Some(&joint_mask),
+                    coverage_mask: None,
+                },
+            ];
+            PoseBlender::blend_layers(
+                &layers,
+                rest_pose.as_ref(),
+                &blend_cfg,
+                &mut acc.as_mut(),
+                &mut pose_out.as_mut(),
+            )
+            .unwrap();
 
-        // Also test borrowed stack accumulator
-        let mut stack_acc = PoseAccumulatorMut::try_new(
-            65,
-            &mut stack_tr,
-            Some(&mut stack_scale),
-            &mut stack_w,
-            &mut stack_meta,
-        )
-        .unwrap();
-        PoseBlender::begin(&mut stack_acc);
+            // Full borrowed stack accumulator lifecycle (non-unit -> unit order)
+            let mut stack_acc = PoseAccumulatorMut::try_new_zeroed(
+                65,
+                &mut stack_tr,
+                Some(&mut stack_scale),
+                &mut stack_w,
+                &mut stack_meta,
+            )
+            .unwrap();
+            let mut stack_out = LocalPoseMut::try_new_tracked(
+                65,
+                &mut stack_out_tr,
+                Some(&mut stack_out_scale),
+                &mut stack_unit,
+            )
+            .unwrap();
+            PoseBlender::accumulate_layer(&mut stack_acc, layers[1], blend_cfg.simd_mode).unwrap();
+            PoseBlender::accumulate_layer(
+                &mut stack_acc,
+                BlendLayer {
+                    pose: pose_b.as_ref(),
+                    weight: 0.4,
+                    joint_mask: None,
+                    coverage_mask: None,
+                },
+                blend_cfg.simd_mode,
+            )
+            .unwrap();
+            PoseBlender::finalize(&stack_acc, rest_pose.as_ref(), &blend_cfg, &mut stack_out)
+                .unwrap();
 
-        PoseBlender::apply_additive_local(
-            &mut pose_out.as_mut(),
-            AdditivePoseRef::from_local_ref(additive.as_ref().as_local_ref()),
-            0.5,
-            Some(&joint_mask),
-            None,
-            &blend_cfg,
-        )
-        .unwrap();
-        PoseBlender::apply_additive_mesh_space(
-            &sk,
-            &mut pose_out.as_mut(),
-            additive.as_ref(),
-            0.5,
-            Some(&joint_mask),
-            None,
-            &blend_cfg,
-            &mut rot_scratch,
-        )
-        .unwrap();
-        let _ = blend_root_motion(
-            &[
-                (RootMotionDelta::IDENTITY, 0.5),
-                (
-                    RootMotionDelta {
-                        translation: Vec3::Z,
-                        rotation: Quat::IDENTITY,
-                    },
-                    0.5,
-                ),
-            ],
-            RootTranslationBlend::default(),
-        );
-    });
+            // Positive + negative (subtractive scale preflight) additive local & mesh-space
+            PoseBlender::apply_additive_local(
+                &mut pose_out.as_mut(),
+                AdditivePoseRef::from_local_ref(additive.as_ref().as_local_ref()),
+                0.35,
+                Some(&joint_mask),
+                None,
+                &blend_cfg,
+            )
+            .unwrap();
+            PoseBlender::apply_additive_local(
+                &mut pose_out.as_mut(),
+                AdditivePoseRef::from_local_ref(additive.as_ref().as_local_ref()),
+                -0.25,
+                Some(&joint_mask),
+                None,
+                &blend_cfg,
+            )
+            .unwrap();
+            PoseBlender::apply_additive_mesh_space(
+                &sk,
+                &mut pose_out.as_mut(),
+                additive.as_ref(),
+                0.25,
+                Some(&joint_mask),
+                None,
+                &blend_cfg,
+                &mut rot_scratch,
+            )
+            .unwrap();
+            let _ = blend_root_motion(
+                &[
+                    (RootMotionDelta::IDENTITY, 0.5),
+                    (
+                        RootMotionDelta {
+                            translation: Vec3::Z,
+                            rotation: Quat::IDENTITY,
+                        },
+                        0.5,
+                    ),
+                ],
+                RootTranslationBlend::default(),
+            );
+        },
+    );
+
+    // Restore rigid unit-scale pose before rigid DualQuat export
+    clip.sample_pose(
+        t0,
+        id_binding.as_ref(),
+        Some(rest_pose.as_ref()),
+        &mut pose_out.as_mut(),
+    )
+    .unwrap();
 
     assert_zero_alloc("FK + skinning + LOD + dual quats", || {
         local_to_model(

@@ -2,14 +2,15 @@
 
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use prepose::{
-    AdditivePose, BlendLayer, BlendModeConfig, BoundingSphere, ClipBinding, ClipBindingRef,
-    ClipView, CompiledLodMask, DualQuat, JointVelocity, LocalPose, MissingJointPolicy,
-    PoseAccumulator, PoseBlender, PoseWriter, RootTime, RootTranslationBlend, SampleTime,
-    ScaleBlock8, ScaleInheritance, SkeletonView, TrBlock8, Transform, blend_root_motion,
-    local_to_dual_quats, local_to_model, local_to_model_lod, local_to_skinning_affines_mapped,
-    local_to_skinning_matrices, local_to_skinning_matrices_mapped, math,
+    AdditivePose, BindError, BlendLayer, BlendModeConfig, BoundingSphere, ClipBinding,
+    ClipBindingRef, ClipView, CompiledLodMask, DualQuat, JointVelocity, LocalPose,
+    MissingJointPolicy, PoseAccumulator, PoseBlender, PoseWriter, RootTime, RootTranslationBlend,
+    SampleTime, ScaleBlock8, ScaleInheritance, SkeletonView, TrBlock8, Transform,
+    blend_root_motion, local_to_dual_quats, local_to_model, local_to_model_lod,
+    local_to_skinning_affines_mapped, local_to_skinning_matrices,
+    local_to_skinning_matrices_mapped, math,
 };
-use prepose_bench::{cook_fixture, make_humanoid_fixture};
+use prepose_bench::{cook_fixture, make_humanoid_fixture, transform_bits_eq};
 use prepose_cook::{CookConfig, PrecisionOutcome};
 
 struct AoSWriter<'a>(&'a mut [Transform]);
@@ -94,14 +95,22 @@ fn humanoid_24_65_128_end_to_end_compression_and_bit_exact_sinks() {
             )
             .unwrap();
             aosoa.write_transforms(&mut exported).unwrap();
-            assert_eq!(exported, aos, "sample_pose != sample_pose_writer");
+            for j in 0..joints {
+                assert!(
+                    transform_bits_eq(exported[j], aos[j]),
+                    "sample_pose != sample_pose_writer bit-exact at joint {j}"
+                );
+            }
 
             // O(1) single-joint sample MUST match full pose bit-for-bit
             for j in [0, 1, 7, 8, 15, joints / 2, joints - 1] {
                 let single = clip
                     .sample_joint(sample_time, j, Some(fixture.skeleton.rest_pose[j]))
                     .unwrap();
-                assert_eq!(single, aos[j], "sample_joint({j}) diverged");
+                assert!(
+                    transform_bits_eq(single, aos[j]),
+                    "sample_joint({j}) diverged bit-exact"
+                );
             }
         }
 
@@ -171,12 +180,29 @@ fn partial_mapped_overlay_blend_velocity_and_lod_fk_pipeline() {
         ));
     }
     let big_rest_pose = LocalPose::from_transforms(&big_rest);
+    // Verify default expanded skeleton hash is rejected when mismatched
+    let mismatched_sk = SkeletonView {
+        parents: &big_parents,
+        rest_pose: big_rest_pose.as_ref(),
+        skeleton_hash: clip.header().skeleton_hash ^ 1,
+    };
+    let track_to_joint: Vec<u16> = (0..24_u16).rev().collect();
+    assert!(matches!(
+        ClipBinding::try_mapped(
+            &clip,
+            &mismatched_sk,
+            &track_to_joint,
+            MissingJointPolicy::ZeroWeightMask,
+        ),
+        Err(BindError::SkeletonHashMismatch { .. })
+    ));
+
+    // Compatible skeleton sharing an explicit external binding hash with genuinely reversed tracks
     let big_sk = SkeletonView {
         parents: &big_parents,
         rest_pose: big_rest_pose.as_ref(),
         skeleton_hash: clip.header().skeleton_hash,
     };
-    let track_to_joint: Vec<u16> = (0..24).collect();
     let overlay_binding = ClipBinding::try_mapped(
         &clip,
         &big_sk,
