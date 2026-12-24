@@ -251,6 +251,7 @@ impl Segment<'_> {
             if w == WIDTH_QUAT_F32 {
                 result = self.track.values[self.start + f].map(clean);
                 code = result.map(f32::to_bits);
+                result = math::quat_safe_norm(Quat::from_array(result), Quat::IDENTITY).to_array();
             } else {
                 for c in 0..k {
                     let range = self.ranges[c];
@@ -310,6 +311,21 @@ impl Segment<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_quat_codes_keep_sign_but_candidates_are_normalized() {
+        let cfg = CookConfig::default();
+        let raw = RawClip {
+            duration_sec: Some(0.),
+            ..Default::default()
+        };
+        let src = preprocess::prepare(&RawSkeleton::default(), &raw, &cfg).unwrap();
+        let q = [-0.99999994, 0., 0., 0.];
+        let mut tr = Track::new(R, 3, vec![q]);
+        tr.animate(&src);
+        let (encoded, decoded) = tr.segment(&src, 0).encode(WIDTH_QUAT_F32);
+        assert_eq!(encoded.codes[0], q.map(f32::to_bits));
+        assert_eq!(decoded[0], [-1., 0., 0., 0.]);
+    }
     #[test]
     fn unorm8_outward_contains_grid_boundaries_and_signed_ranges() {
         for (low, high) in [(-17.219, 0.007), (0., 1.), (-0.99, 0.97), (1e-28, 3e-28)] {

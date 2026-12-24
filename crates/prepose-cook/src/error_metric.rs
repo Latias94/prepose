@@ -47,6 +47,16 @@ pub(crate) struct Affine {
     columns: [Point; 3],
     translation: Point,
 }
+impl From<glam::Affine3A> for Affine {
+    fn from(m: glam::Affine3A) -> Self {
+        let col = |v: glam::Vec3A| Point::from(Vec3::from(v));
+        let a = m.matrix3;
+        Self {
+            columns: [a.x_axis, a.y_axis, a.z_axis].map(col),
+            translation: col(m.translation),
+        }
+    }
+}
 impl Affine {
     const IDENTITY: Self = Self {
         columns: [
@@ -144,6 +154,9 @@ struct Maps {
     child: Affine,
     local_scale: [f64; 3],
 }
+pub(crate) const fn working_bytes_per_bone_frame() -> usize {
+    4 * size_of::<Maps>() + 5 * size_of::<Transform>() + 3 * size_of::<Value>()
+}
 impl Maps {
     const IDENTITY: Self = Self {
         shell: Affine::IDENTITY,
@@ -199,20 +212,47 @@ pub(crate) fn error(a: Affine, b: Affine, r: f64) -> f64 {
         return f64::INFINITY;
     }
     let d = a.translation - b.translation;
-    let mut max = d.dot(d);
-    for (u, v) in a.columns.into_iter().zip(b.columns) {
-        let p = d + (u - v) * r;
-        max = max.max(p.dot(p));
-    }
-    math::sqrt_f64(max)
+    let diff = core::array::from_fn(|i| a.columns[i] - b.columns[i]);
+    // For every |p| <= r, |d + E p| <= |d| + r sqrt(||E^T E||_inf).
+    d.norm() + r * spectral_bound(diff)
 }
+
+pub(crate) fn additive_error(src: &SourceClip, a: Quat, b: Quat, r: f64) -> f64 {
+    if src.raw.additive_mode == AdditiveMode::None || a == b {
+        return 0.;
+    }
+    let half = |q| {
+        Affine::rotation(
+            math::quat_nlerp(Quat::IDENTITY, q, 0.5)
+                .to_array()
+                .map(f64::from),
+        )
+    };
+    error(half(a), half(b), r)
+}
+
 pub(crate) fn matching_endpoints(src: &SourceClip) -> bool {
-    let start = fk(src, |j| src.bones[j].samples[0]);
-    let end = fk(src, |j| src.bones[j].samples[src.n - 1]);
-    src.bones
-        .iter()
-        .enumerate()
-        .all(|(j, b)| error(start[j], end[j], b.shell) <= b.tolerance)
+    let last = src.n - 1;
+    [false, true].into_iter().all(|mid| {
+        let local = |j: usize, f: usize| {
+            let b = &src.bones[j];
+            if mid {
+                blend(b.samples[last - 1], b.samples[f], 0.5, b.step)
+            } else {
+                b.samples[f]
+            }
+        };
+        let start = fk(src, |j| local(j, 0));
+        let end = fk(src, |j| local(j, last));
+        src.bones.iter().enumerate().all(|(j, b)| {
+            let a = local(j, 0);
+            let z = local(j, last);
+            same_signs(a.scale, z.scale)
+                && error(start[j], end[j], b.shell)
+                    .max(additive_error(src, a.rotation, z.rotation, b.shell))
+                    < 0.25 * b.tolerance
+        })
+    })
 }
 
 /// Nearest resident endpoints for each frame and half-frame of a segment.
@@ -260,14 +300,23 @@ impl<'a> Grid<'a> {
                 if r <= l + 1 {
                     return true;
                 }
+                let mut valid = true;
                 let worlds = forward(self.src, |j| {
                     let b = &self.src.bones[j];
-                    blend(b.samples[first + l], b.samples[first + r], a, b.step)
+                    let x = blend(b.samples[first + l], b.samples[first + r], a, b.step);
+                    let original = self.locals[j][t];
+                    if t % 2 == 0 {
+                        valid &= scale_ok(x.scale, original.scale, self.src.config.scale_floor);
+                    }
+                    valid &= additive_error(self.src, original.rotation, x.rotation, b.shell)
+                        <= self.src.config.strip_tolerance_factor as f64 * b.tolerance;
+                    x
                 });
-                self.src.bones.iter().enumerate().all(|(j, b)| {
-                    error(self.world[t][j].shell, worlds[j].shell, b.shell)
-                        <= self.src.config.strip_tolerance_factor as f64 * b.tolerance
-                })
+                valid
+                    && self.src.bones.iter().enumerate().all(|(j, b)| {
+                        error(self.world[t][j].shell, worlds[j].shell, b.shell)
+                            <= self.src.config.strip_tolerance_factor as f64 * b.tolerance
+                    })
             })
     }
     pub fn cache(&self, j: usize) -> Cache<'_> {
@@ -297,6 +346,11 @@ impl<'a> Grid<'a> {
             src: self.src,
             world: &self.world,
             locals: &self.locals,
+            sub_maps: if mode == ScaleInheritance::IgnoreParentScale {
+                vec![Maps::IDENTITY; nodes.len()]
+            } else {
+                Vec::new()
+            },
             nodes,
             relative,
         }
@@ -308,20 +362,26 @@ pub(crate) struct Cache<'a> {
     locals: &'a [Vec<Transform>],
     nodes: Vec<(usize, usize)>,
     relative: Vec<Maps>,
+    sub_maps: Vec<Maps>,
 }
 impl Cache<'_> {
-    pub fn ratio(&self, mut local: impl FnMut(usize) -> Transform) -> f64 {
+    pub fn ratio(&mut self, early_exit: bool, mut local: impl FnMut(usize) -> Transform) -> f64 {
         let mut rho = 0_f64;
         let b = &self.src.bones[self.nodes[0].0];
         let mode = self.src.config.scale_inheritance;
-        let mut sub_maps = if mode == ScaleInheritance::IgnoreParentScale {
-            vec![Maps::IDENTITY; self.nodes.len()]
-        } else {
-            Vec::new()
-        };
+        let sub_maps = &mut self.sub_maps;
         for (t, world) in self.world.iter().enumerate() {
             let parent = b.parent.map_or(Maps::IDENTITY, |p| world[p]);
-            let candidate = compose(parent, local(t), mode);
+            let x = local(t);
+            rho = rho.max(
+                additive_error(
+                    self.src,
+                    self.locals[self.nodes[0].0][t].rotation,
+                    x.rotation,
+                    b.shell,
+                ) / b.tolerance,
+            );
+            let candidate = compose(parent, x, mode);
             if mode == ScaleInheritance::FullAffine {
                 for (idx, &(j, _)) in self.nodes.iter().enumerate() {
                     let joint = &self.src.bones[j];
@@ -346,17 +406,39 @@ impl Cache<'_> {
                     );
                 }
             }
+            if early_exit && rho > 1. {
+                return rho;
+            }
         }
         rho
     }
 }
 
-pub(crate) fn extent(m: Affine, r: f64) -> (Point, f64) {
-    // Largest singular value bounded by sqrt(max row sum of |A^T A|).
-    let bound = m
-        .columns
-        .map(|a| m.columns.map(|b| a.dot(b).abs()).into_iter().sum::<f64>())
+fn same_signs(a: Vec3, b: Vec3) -> bool {
+    a.to_array().map(f32::is_sign_negative) == b.to_array().map(f32::is_sign_negative)
+}
+pub(crate) fn scale_ok(v: Vec3, original: Vec3, min: f32) -> bool {
+    v.abs().min_element() >= min && same_signs(v, original)
+}
+fn spectral_bound(columns: [Point; 3]) -> f64 {
+    let bound = columns
+        .map(|a| columns.map(|b| a.dot(b).abs()).into_iter().sum::<f64>())
         .into_iter()
         .fold(0., f64::max);
-    (m.translation, math::sqrt_f64(bound) * r)
+    math::sqrt_f64(bound)
+}
+pub(crate) fn extent(m: Affine, r: f64) -> (Point, f64) {
+    (m.translation, spectral_bound(m.columns) * r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shell_covers_negative_axis_when_positive_errors_cancel() {
+        let mut m = Affine::IDENTITY;
+        m.translation.0[0] = 0.00009;
+        m.columns[0].0[0] = 0.995;
+        assert!(error(m, Affine::IDENTITY, 0.03) >= 0.00024);
+    }
 }

@@ -10,7 +10,7 @@ pub(crate) struct Plan {
 }
 pub(crate) struct Block {
     pub mask: u32,
-    pub bounds: Result<[f32; 4]>,
+    pub uniform_scale: bool,
     pub data: Vec<Option<Encoded>>,
 }
 
@@ -79,9 +79,9 @@ fn replace(x: Transform, k: usize, v: Value) -> Transform {
     }
 }
 fn scale_ok(v: Value, original: Value, min: f32) -> bool {
-    (0..3).all(|i| v[i].abs() >= min && v[i].is_sign_negative() == original[i].is_sign_negative())
+    error_metric::scale_ok(Vec3::from_slice(&v), Vec3::from_slice(&original), min)
 }
-fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool) {
+fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool, raw_scalars: bool) {
     if src.n == 0 {
         return;
     }
@@ -93,8 +93,9 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool) {
         let mut cache = None;
         for k in [R, T, S] {
             let tr = &mut tracks[k * count + j];
-            let default = channel(b.default, k);
-            if tr.values.iter().all(|&v| v == default) {
+            let default = channel(b.raw_default, k);
+            let allow_default = k != S || !b.scale_default_floored;
+            if allow_default && tr.values.iter().all(|&v| v == default) {
                 continue;
             }
             let (mut stored, axis, mut decoded) = quantize::constant(&tr.values, k);
@@ -104,6 +105,9 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool) {
             }
             let mut found = false;
             for (class, value) in [(Class::Default, default), (Class::Constant, decoded)] {
+                if class == Class::Default && !allow_default {
+                    continue;
+                }
                 if k == S
                     && !tr
                         .values
@@ -117,7 +121,7 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool) {
                     && (exact
                         || cache
                             .get_or_insert_with(|| grid.cache(j))
-                            .ratio(|t| replace(local[t], k, value))
+                            .ratio(true, |t| replace(local[t], k, value))
                             > 1.)
                 {
                     continue;
@@ -138,7 +142,7 @@ fn fold(src: &SourceClip, tracks: &mut [Track], exact: bool) {
         grid.locals[j] = local;
     }
     for (tr, c) in tracks[3 * count..].iter_mut().zip(&src.scalars) {
-        let tol = if exact { 0. } else { c.tolerance };
+        let tol = if raw_scalars { 0. } else { c.tolerance };
         let (mid, _, _) = quantize::constant(&tr.values, SCALAR);
         if c.values.iter().all(|&x| (x as f64).abs() <= tol) {
             continue;
@@ -171,7 +175,7 @@ fn rates(
     let k = tr.kind;
     if tr.class != Class::Animated {
         let v = if tr.class == Class::Default {
-            channel(b.default, k)
+            channel(b.raw_default, k)
         } else if k == R {
             math::quat_reconstruct_dropped([tr.stored[0], tr.stored[1], tr.stored[2]], tr.axis)
                 .to_array()
@@ -201,7 +205,8 @@ fn rates(
                 }
             })
             .collect();
-        if k == S
+        if !exact
+            && k == S
             && !values
                 .iter()
                 .step_by(2)
@@ -218,39 +223,75 @@ fn rates(
     }
     out
 }
-fn select(cache: &error_metric::Cache, candidates: &[Vec<Rate>; 3]) -> [usize; 3] {
-    let measure = |idx: [usize; 3]| {
-        cache.ratio(|t| transform(core::array::from_fn(|k| candidates[k][idx[k]].values[t])))
-    };
+fn select(
+    candidates: &[Vec<Rate>; 3],
+    target: f64,
+    mut measure: impl FnMut([usize; 3]) -> f64,
+) -> Option<[usize; 3]> {
     let mut idx = [0; 3];
     let mut rho = measure(idx);
-    while rho > 1. {
+    while rho > target {
         let mut best = None;
         for k in [R, T, S] {
-            let Some(next) = candidates[k].get(idx[k] + 1) else {
-                continue;
-            };
             let mut trial = idx;
-            trial[k] += 1;
-            let error = measure(trial);
-            let gain = (rho - error) / (next.bits - candidates[k][idx[k]].bits) as f64;
-            if best.is_none_or(|(score, _, _)| gain > score) {
-                best = Some((gain, trial, error))
+            for next in idx[k] + 1..candidates[k].len() {
+                trial[k] = next;
+                let error = measure(trial);
+                if error < rho {
+                    let bits = candidates[k][next].bits - candidates[k][idx[k]].bits;
+                    let gain = (rho - error) / bits as f64;
+                    if best.is_none_or(|(score, _, _)| gain > score) {
+                        best = Some((gain, trial, error));
+                    }
+                    break;
+                }
             }
         }
-        let Some((_, trial, error)) = best else { break };
+        let Some((_, trial, error)) = best else {
+            if rho <= 1. {
+                break;
+            }
+            // Equal worst probes can block every single-channel improvement.
+            idx = core::array::from_fn(|k| candidates[k].len() - 1);
+            if measure(idx) > 1. {
+                return None;
+            }
+            break;
+        };
         idx = trial;
         rho = error;
     }
-    idx
+    for k in [S, T, R] {
+        for lower in (0..idx[k]).rev() {
+            let mut trial = idx;
+            trial[k] = lower;
+            if measure(trial) > target {
+                break;
+            }
+            idx = trial;
+        }
+    }
+    Some(idx)
 }
-fn segment(src: &SourceClip, tracks: &[Track], i: usize, exact: bool) -> Block {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Strip,
+    Full,
+    Raw,
+}
+fn segment(
+    src: &SourceClip,
+    tracks: &[Track],
+    i: usize,
+    search: Search,
+    raw_scalars: bool,
+) -> Block {
     let span = src.span(i);
     let n = span.len();
     let count = src.bones.len();
     let mut mask = full_resident_mask(n as u8);
     let mut grid = Grid::new(src, 2 * span.start..2 * span.end - 1);
-    if !exact
+    if search == Search::Strip
         && src.config.enable_frame_stripping
         && tracks[..3 * count]
             .iter()
@@ -264,20 +305,54 @@ fn segment(src: &SourceClip, tracks: &[Track], i: usize, exact: bool) -> Block {
         }
     }
     let pairs = intervals(n, mask);
+    let mut uniform_scale = true;
     let mut data: Vec<_> = (0..tracks.len()).map(|_| None).collect();
     for j in (0..count).rev() {
-        let mut options: [Vec<Rate>; 3] =
-            core::array::from_fn(|k| rates(src, &tracks[k * count + j], j, i, &pairs, exact));
-        if options.iter().any(Vec::is_empty) {
-            // A stripped scale can cross its signed floor even when shell displacement is tiny.
-            return segment(src, tracks, i, true);
-        }
-        let idx = if options.iter().all(|v| v.len() == 1) {
-            [0; 3]
+        let mut options: [Vec<Rate>; 3] = core::array::from_fn(|k| {
+            rates(
+                src,
+                &tracks[k * count + j],
+                j,
+                i,
+                &pairs,
+                search == Search::Raw,
+            )
+        });
+        let choice = if options.iter().any(Vec::is_empty) {
+            None
+        } else if search == Search::Raw || options.iter().all(|v| v.len() == 1) {
+            Some([0; 3])
         } else {
-            select(&grid.cache(j), &options)
+            // Leave headroom for accumulated f32 rounding on joint chains.
+            let b = &src.bones[j];
+            let target = if b.parent.is_some() || !b.children.is_empty() {
+                0.9
+            } else {
+                1.
+            };
+            let mut cache = grid.cache(j);
+            select(&options, target, |idx| {
+                cache.ratio(false, |t| {
+                    transform(core::array::from_fn(|k| options[k][idx[k]].values[t]))
+                })
+            })
+        };
+        let Some(idx) = choice else {
+            let retry = if mask != full_resident_mask(n as u8) {
+                Search::Full
+            } else {
+                Search::Raw
+            };
+            drop(grid);
+            drop(data);
+            return segment(src, tracks, i, retry, raw_scalars);
         };
         let chosen: [Rate; 3] = core::array::from_fn(|k| options[k].swap_remove(idx[k]));
+        uniform_scale &= chosen[S]
+            .values
+            .iter()
+            .step_by(2)
+            .all(|v| v[0] == v[1] && v[1] == v[2]);
         for (t, x) in grid.locals[j].iter_mut().enumerate() {
             *x = transform(core::array::from_fn(|k| chosen[k].values[t]));
         }
@@ -297,7 +372,7 @@ fn segment(src: &SourceClip, tracks: &[Track], i: usize, exact: bool) -> Block {
         }
         let segment = tr.segment(src, i);
         for w in segment.widths() {
-            if exact && w != WIDTH_RAW {
+            if raw_scalars && w != WIDTH_RAW {
                 continue;
             }
             let (enc, values) = segment.encode(w);
@@ -312,17 +387,17 @@ fn segment(src: &SourceClip, tracks: &[Track], i: usize, exact: bool) -> Block {
             }
         }
     }
-    let bounds = if src.config.emit_bnds && count > 0 {
-        metadata::bounds(src, i, &grid.locals)
-    } else {
-        Ok([0.; 4])
-    };
-    Block { mask, data, bounds }
+    Block {
+        mask,
+        uniform_scale,
+        data,
+    }
 }
-fn build(src: &SourceClip, exact: bool, parallel: bool) -> Plan {
+fn build(src: &SourceClip, exact: bool, raw_scalars: bool, parallel: bool) -> Plan {
     let mut tracks = tracks(src, exact);
-    fold(src, &mut tracks, exact);
-    let encode = |i| segment(src, &tracks, i, exact);
+    fold(src, &mut tracks, exact, raw_scalars);
+    let search = if exact { Search::Raw } else { Search::Strip };
+    let encode = |i| segment(src, &tracks, i, search, raw_scalars);
     let indices = 0..src.segments();
     #[cfg(feature = "rayon")]
     if parallel && indices.len() > 1 {
@@ -336,20 +411,66 @@ fn build(src: &SourceClip, exact: bool, parallel: bool) -> Plan {
     Plan { tracks, segments }
 }
 pub(crate) fn optimize(src: &SourceClip) -> Plan {
-    build(src, false, true)
+    build(src, false, false, true)
 }
-pub(crate) fn lossless(src: &SourceClip) -> Plan {
-    build(src, true, true)
+pub(crate) fn recover_all(src: &SourceClip, raw_scalars: bool) -> Plan {
+    build(src, true, raw_scalars, true)
 }
 #[cfg(test)]
 pub(crate) fn serial(src: &SourceClip) -> Plan {
-    build(src, false, false)
+    build(src, false, false, false)
 }
 
-pub(crate) fn recover_segments(src: &SourceClip, plan: &mut Plan, failed: &[bool]) {
+pub(crate) fn recover_segments(
+    src: &SourceClip,
+    plan: &mut Plan,
+    failed: &[bool],
+    full_only: bool,
+) {
     for (i, &retry) in failed.iter().enumerate() {
-        if retry {
-            plan.segments[i] = segment(src, &plan.tracks, i, true);
+        if retry
+            && (!full_only || plan.segments[i].mask != full_resident_mask(src.span(i).len() as u8))
+        {
+            let search = if full_only { Search::Full } else { Search::Raw };
+            plan.segments[i] = segment(src, &plan.tracks, i, search, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_search_skips_plateaus_and_reclaims_redundant_bits() {
+        let rate = |bits| Rate {
+            width: 0,
+            bits,
+            values: vec![],
+        };
+        let candidates = [
+            vec![rate(0), rate(3)],
+            vec![rate(0), rate(3), rate(6)],
+            vec![rate(0)],
+        ];
+        // Only T at the second higher width makes progress. Never buy a zero-gain R step.
+        let mut trials = Vec::new();
+        let chosen = select(&candidates, 1., |idx| {
+            trials.push(idx);
+            if idx[T] == 2 { 0.95 } else { 2. }
+        });
+        assert_eq!(chosen, Some([0, 2, 0]));
+        assert!(!trials.contains(&[1, 1, 0]));
+        // R has the best initial gain per bit, but T alone suffices eventually.
+        let chosen = select(&candidates, 1., |[r, t, _]| {
+            if t == 2 {
+                0.8
+            } else if r == 1 {
+                1.1
+            } else {
+                2.
+            }
+        });
+        assert_eq!(chosen, Some([0, 2, 0]));
     }
 }

@@ -282,12 +282,16 @@ fn header(src: &SourceClip, plan: &Plan, out: &mut [u32]) {
     }
     if n > 0 && plan.tracks[2 * n].k == 1 {
         features |= req::UNIFORM_SCALE;
-        if src.bones.iter().enumerate().all(|(j, b)| {
-            let s = b.default.scale;
-            plan.tracks[2 * n + j].class != Class::Default || (s.x == s.y && s.y == s.z)
-        }) {
-            flags |= opt::UNIFORM_SCALE_ONLY;
-        }
+    }
+    if n > 0
+        && plan.segments.iter().all(|s| s.uniform_scale)
+        && (src.n > 0
+            || src.bones.iter().all(|b| {
+                let s = b.default.scale;
+                s.x == s.y && s.y == s.z
+            }))
+    {
+        flags |= opt::UNIFORM_SCALE_ONLY;
     }
     if src.root.is_some() {
         features |= req::HAS_ROOT_MOTION;
@@ -360,14 +364,27 @@ pub(crate) fn pack(src: &SourceClip, plan: &Plan) -> Result<Vec<u8>> {
     }
     scalars(src, plan, &mut out);
     let start = out.len();
-    metadata::append(src, plan, &mut out)?;
+    metadata::append(src, &mut out);
     finish(&mut out, SectionId::Metadata, start);
     out.resize(out.len().next_multiple_of(4), 0);
+    let actual_bytes = (out.len() as u64)
+        .checked_mul(4)
+        .ok_or(CookError::Overflow)?;
+    let max_bytes = src.config.max_output_bytes as u64;
+    if actual_bytes > max_bytes {
+        return Err(CookError::OutputSizeExceeded {
+            actual_bytes,
+            max_bytes,
+        });
+    }
     if out.len() > u32::MAX as usize {
         return Err(CookError::Overflow);
     }
     header(src, plan, &mut out);
     let mut bytes: Vec<_> = out.into_iter().flat_map(u32::to_le_bytes).collect();
+    if src.config.emit_bnds && src.n > 0 && !src.bones.is_empty() {
+        metadata::fill_bounds(src, &mut bytes)?;
+    }
     let hash = format::compute_content_hash(&bytes);
     bytes[60..64].copy_from_slice(&hash.to_le_bytes());
     Ok(bytes)
