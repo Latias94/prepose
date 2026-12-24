@@ -1034,10 +1034,14 @@ impl Quat {
 
     /// Shortest-arc spherical interpolation between unit quaternions.
     ///
-    /// Uses [Self::nlerp] when the aligned dot product exceeds `0.9995`. Interior results
-    /// are normalized with signed zeros cleared. Both endpoints are returned verbatim.
-    #[inline]
+    /// Uses [Self::nlerp] when the aligned dot product is at least `0.9995`. Interior points
+    /// in `[0.0, 1.0]` evaluate one `sin_cos` pair and normalize the resulting blend; endpoints
+    /// are returned verbatim and signed zeros are cleared on interior results.
+    #[inline(always)]
     pub fn slerp(self, rhs: Self, t: f32) -> Self {
+        if !(0.0..=1.0).contains(&t) {
+            return self.slerp_extrapolate(rhs, t);
+        }
         if t == 0.0 {
             return self;
         }
@@ -1047,23 +1051,65 @@ impl Quat {
         let dot = self.dot(rhs);
         let (a, b) = self.shortest_arc(rhs, dot);
         let aligned_dot = abs_f32(dot);
-        if aligned_dot > 0.9995 {
-            return a.normalized_blend(b, 1.0 - t, t);
-        }
-        let theta = acos(aligned_dot);
-        let [sin_a, sin_b, sin_theta] = slerp_sines((1.0 - t) * theta, t * theta, theta);
-        a.normalized_blend(b, sin_a / sin_theta, sin_b / sin_theta)
+        let (left, right) = if aligned_dot >= 0.9995 {
+            (1.0 - t, t)
+        } else {
+            let theta = Self::interpolation_angle(aligned_dot);
+            let (sin_t, cos_t) = sin_cos(t * theta);
+            let sin_theta = sqrt_f32(1.0 - aligned_dot * aligned_dot);
+            // The common positive divisor cancels in the final normalization.
+            (sin_theta * cos_t - aligned_dot * sin_t, sin_t)
+        };
+        a.normalized_blend(b, left, right)
+    }
+
+    #[cold]
+    fn slerp_extrapolate(self, rhs: Self, t: f32) -> Self {
+        let dot = self.dot(rhs);
+        let (a, b) = self.shortest_arc(rhs, dot);
+        let aligned_dot = abs_f32(dot);
+        let (left, right) = if aligned_dot > 0.9995 {
+            (1.0 - t, t)
+        } else {
+            let theta = acos(aligned_dot);
+            let [left, right, denom] = slerp_sines((1.0 - t) * theta, t * theta, theta);
+            (left / denom, right / denom)
+        };
+        a.normalized_blend(b, left, right)
+    }
+
+    #[inline(always)]
+    fn interpolation_angle(dot: f32) -> f32 {
+        // acos(dot) = sqrt(z) * P(z), z = (1-dot)/2. Interpolate
+        // 2*asin(sqrt(z))/sqrt(z) at the eight Chebyshev roots on [0, 1/2].
+        // Pairing independent terms shortens the dependency chain.
+        let z = 0.5 * (1.0 - dot);
+        let z2 = z * z;
+        let p0 = 2.0 + z * 0.333_339_1;
+        let p1 = 0.149_762_29 + z * 0.092_961_7;
+        let p2 = 0.033_462_778 + z * 0.151_079_5;
+        let p3 = -0.180_172_43 + z * 0.219_347_97;
+        sqrt_f32(z) * ((p0 + z2 * p1) + (z2 * z2) * (p2 + z2 * p3))
     }
 
     #[inline]
     fn shortest_arc(self, rhs: Self, dot: f32) -> (Self, Self) {
-        let dot = if abs_f32(dot) <= 1.0e-5 {
-            let product = |lhs, rhs| f64::from(lhs) * f64::from(rhs);
-            ((product(self.x, rhs.x) + product(self.y, rhs.y)) + product(self.z, rhs.z))
-                + product(self.w, rhs.w)
-        } else {
-            f64::from(dot)
-        };
+        if abs_f32(dot) > 1.0e-5 {
+            let sign = dot.to_bits() & 0x8000_0000;
+            let align = |v: f32| f32::from_bits(v.to_bits() ^ sign);
+            return (
+                self,
+                Self::from_xyzw(align(rhs.x), align(rhs.y), align(rhs.z), align(rhs.w)),
+            );
+        }
+        self.resolve_arc_tie(rhs)
+    }
+
+    #[cold]
+    fn resolve_arc_tie(self, rhs: Self) -> (Self, Self) {
+        let product = |lhs, rhs| f64::from(lhs) * f64::from(rhs);
+        let dot = ((product(self.x, rhs.x) + product(self.y, rhs.y)) + product(self.z, rhs.z))
+            + product(self.w, rhs.w);
         if dot == 0.0 {
             (self.canonical_hemisphere(), rhs.canonical_hemisphere())
         } else if dot < 0.0 {
@@ -1073,15 +1119,21 @@ impl Quat {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn normalized_blend(self, rhs: Self, a: f32, b: f32) -> Self {
-        Self {
+        let q = Self {
             x: (self.x * a) + (rhs.x * b),
             y: (self.y * a) + (rhs.y * b),
             z: (self.z * a) + (rhs.z * b),
             w: (self.w * a) + (rhs.w * b),
+        };
+        let len_sq = q.dot(q);
+        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
+            let v = (Vec4::new(q.x, q.y, q.z, q.w) * (1.0 / sqrt_f32(len_sq))).flush_subnormal();
+            Self::from_xyzw(v.x, v.y, v.z, v.w)
+        } else {
+            q.normalize()
         }
-        .normalize()
     }
 
     /// Extracts the signed twist angle around unit `axis` from a relative rotation (`[-PI, PI]`).

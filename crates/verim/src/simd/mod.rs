@@ -188,6 +188,30 @@ mod sealed {
 /// [Self::sqrt]), lanes are bit-identical across Scalar4, Sse2, Avx2, Neon and Wasm128.
 /// Arithmetic never fuses multiply and add. NaN payloads outside the valid domain
 /// are unspecified unless an operation explicitly canonicalizes them.
+///
+/// Pass a token to a generic kernel once per batch. [Self::LANES] values occupy
+/// one register. The same kernel runs on the portable [Scalar4Token] and the
+/// native token selected by [dispatch_simd], without allocating a buffer.
+///
+/// ```rust
+/// use verim::simd::{Scalar4Token, Simd, SliceTooShort};
+///
+/// fn square<S: Simd>(s: S, values: &mut [f32]) -> Result<(), SliceTooShort> {
+///     let x = s.try_load_f32s(values)?;
+///     s.try_store_f32s(s.mul(x, x), values)
+/// }
+///
+/// let mut values = [1.0, 2.0, 3.0, 4.0];
+/// square(Scalar4Token, &mut values).unwrap();
+/// assert_eq!(values, [1.0, 4.0, 9.0, 16.0]);
+/// assert_eq!(square(Scalar4Token, &mut values[..3]), Err(SliceTooShort));
+/// ```
+///
+/// # Errors
+///
+/// [Self::try_load_f32s] and [Self::try_store_f32s] return [SliceTooShort] if
+/// fewer than [Self::LANES] elements remain. [Self::load_f32s] and
+/// [Self::store_f32s] panic on a short slice.
 pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Lane count (`4` or `8`).
     const LANES: usize;
@@ -235,6 +259,25 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     fn load_u32s(self, slice: &[u32]) -> Self::U32s;
     /// Stores `Self::LANES` `u32` values into `slice[..Self::LANES]`.
     fn store_u32s(self, v: Self::U32s, slice: &mut [u32]);
+
+    /// Loads the first vector or returns [SliceTooShort] for a short slice.
+    #[inline(always)]
+    fn try_load_u32s(&self, src: &[u32]) -> Result<Self::U32s, SliceTooShort> {
+        if src.len() < Self::LANES {
+            return Err(SliceTooShort);
+        }
+        Ok(self.load_u32s(src))
+    }
+
+    /// Stores the first vector, leaving a short slice untouched on [SliceTooShort].
+    #[inline(always)]
+    fn try_store_u32s(&self, v: Self::U32s, dst: &mut [u32]) -> Result<(), SliceTooShort> {
+        if dst.len() < Self::LANES {
+            return Err(SliceTooShort);
+        }
+        self.store_u32s(v, dst);
+        Ok(())
+    }
 
     /// Bitwise reinterprets `F32s` as `U32s`.
     fn f32_to_bits(self, v: Self::F32s) -> Self::U32s;
