@@ -47,6 +47,9 @@ pub fn sanitize_zero_subnormal(x: f32) -> f32 {
 /// Guarantees exact endpoints (`alpha == 0.0 => a`, `alpha == 1.0 => b`) and avoids `b - a` overflow.
 #[inline(always)]
 pub fn lerp_f32(a: f32, b: f32, alpha: f32) -> f32 {
+    if a == b {
+        return a;
+    }
     let one_minus = 1.0 - alpha;
     (one_minus * a) + (alpha * b)
 }
@@ -71,6 +74,16 @@ pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
 #[inline(always)]
 pub fn vec3_length_sq(v: Vec3) -> f32 {
     vec3_dot(v, v)
+}
+
+/// Euclidean length without overflow or underflow in the sum of squares.
+#[inline]
+pub fn vec3_length(v: Vec3) -> f32 {
+    let scale = v.abs().max_element();
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    scale * sqrt_f32(vec3_length_sq(v / scale))
 }
 
 /// Strictly non-fused 3D cross product.
@@ -129,6 +142,39 @@ pub fn quat_mul(a: Quat, b: Quat) -> Quat {
     let z = (((a.w * b.z) + (a.x * b.y)) - (a.y * b.x)) + (a.z * b.w);
     let w = (((a.w * b.w) - (a.x * b.x)) - (a.y * b.y)) - (a.z * b.z);
     Quat::from_xyzw(x, y, z, w)
+}
+
+// Root motion keeps its quaternion arithmetic in binary64 across loop powers.
+pub(crate) fn lerp_f64(x: f64, y: f64, alpha: f64) -> f64 {
+    if x == y {
+        x
+    } else {
+        (1.0 - alpha) * x + alpha * y
+    }
+}
+
+pub(crate) fn quat_nlerp64(x: [f64; 4], y: [f64; 4], alpha: f64) -> [f64; 4] {
+    let sign = if quat_dot64(x, y) < 0.0 { -1.0 } else { 1.0 };
+    quat_unit64(core::array::from_fn(|i| lerp_f64(x[i], sign * y[i], alpha)))
+}
+
+fn quat_dot64(a: [f64; 4], b: [f64; 4]) -> f64 {
+    (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + a[3] * b[3])
+}
+
+pub(crate) fn quat_unit64(q: [f64; 4]) -> [f64; 4] {
+    // Validated f32 inputs and products of unit quaternions fit comfortably in f64.
+    let len = sqrt_f64(quat_dot64(q, q));
+    q.map(|v| v / len)
+}
+
+pub(crate) fn quat_mul64([x, y, z, w]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
+    [
+        ((w * a + x * d) + y * c) - z * b,
+        ((w * b - x * c) + y * d) + z * a,
+        ((w * c + x * b) - y * a) + z * d,
+        ((w * d - x * a) - y * b) - z * c,
+    ]
 }
 
 /// Strictly non-fused rotation of `v` by unit quaternion `q` (`q * (0, v) * q^-1`).
@@ -221,8 +267,7 @@ pub fn quat_nlerp_with_angular_velocity(a: Quat, b: Quat, alpha: f32, dt_sec: f3
         return (q, Vec3::ZERO);
     }
     let h_sq = quat_dot(h, h);
-    let denom = dt_sec * h_sq;
-    if denom <= 1.0e-12 || !denom.is_finite() {
+    if h_sq <= 1.0e-12 || !h_sq.is_finite() {
         return (q, Vec3::ZERO);
     }
     let dq = Quat::from_xyzw(
@@ -233,11 +278,9 @@ pub fn quat_nlerp_with_angular_velocity(a: Quat, b: Quat, alpha: f32, dt_sec: f3
     );
     let h_conj = Quat::from_xyzw(-h.x, -h.y, -h.z, h.w);
     let prod = quat_mul(dq, h_conj);
-    let omega = Vec3::new(
-        canonicalize_zero_f32((2.0 * prod.x) / denom),
-        canonicalize_zero_f32((2.0 * prod.y) / denom),
-        canonicalize_zero_f32((2.0 * prod.z) / denom),
-    );
+    let denom = f64::from(dt_sec) * f64::from(h_sq);
+    let angular = |v| canonicalize_zero_f32(((2.0 * f64::from(v)) / denom) as f32);
+    let omega = Vec3::new(angular(prod.x), angular(prod.y), angular(prod.z));
     (q, omega)
 }
 
@@ -247,7 +290,7 @@ pub fn quat_nlerp_with_angular_velocity(a: Quat, b: Quat, alpha: f32, dt_sec: f3
 pub fn quat_drop_canonical(q: Quat, axis: DroppedAxis) -> [f32; 3] {
     let mut arr = [q.x, q.y, q.z, q.w];
     let dropped_idx = axis.xyzw_index();
-    if arr[dropped_idx].is_sign_negative() {
+    if arr[dropped_idx] < 0.0 {
         arr[0] = -arr[0];
         arr[1] = -arr[1];
         arr[2] = -arr[2];
@@ -392,11 +435,15 @@ pub fn affine_to_mat4(a: Affine3A) -> Mat4 {
 #[inline]
 pub fn dual_quat_from_tr(translation: Vec3, rotation: Quat) -> DualQuat {
     let r = quat_safe_norm(rotation, Quat::IDENTITY);
-    let tq = Quat::from_xyzw(translation.x, translation.y, translation.z, 0.0);
-    let d = quat_mul(tq, r);
+    let tq = Quat::from_xyzw(
+        0.5 * translation.x,
+        0.5 * translation.y,
+        0.5 * translation.z,
+        0.0,
+    );
     DualQuat {
         real: r,
-        dual: Quat::from_xyzw(0.5 * d.x, 0.5 * d.y, 0.5 * d.z, 0.5 * d.w),
+        dual: quat_mul(tq, r),
     }
 }
 
@@ -424,7 +471,11 @@ pub fn simd_active_lanes_mask<S: Simd>(s: S, count: usize) -> S::Mask {
 #[inline(always)]
 pub fn simd_lerp<S: Simd>(s: S, a: S::F32s, b: S::F32s, alpha: S::F32s) -> S::F32s {
     let one_minus = s.sub(s.splat_f32(1.0), alpha);
-    s.add(s.mul(one_minus, a), s.mul(alpha, b))
+    s.select(
+        s.cmp_eq(a, b),
+        a,
+        s.add(s.mul(one_minus, a), s.mul(alpha, b)),
+    )
 }
 
 /// Wide-SIMD balanced-tree 4D quaternion dot product `((x0*x1)+(y0*y1)) + ((z0*z1)+(w0*w1))`
@@ -559,4 +610,66 @@ pub fn simd_quat_safe_norm<S: Simd>(
         s.select(r_ok, rw, fw),
     );
     (nx, ny, nz, nw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verim::simd::Scalar4Token;
+
+    #[test]
+    fn constant_lerp_and_dropped_negative_zero() {
+        let s = Scalar4Token;
+        let a = [1000.0, -0.0, 1.0, -5.0];
+        let b = [1000.0, 0.0, 1.0, 9.0];
+        let alpha = [0.058, 0.5, 33_554_432.0, 0.25];
+        let mut values = [0.0; 4];
+        s.store_f32s(
+            simd_lerp(s, s.load_f32s(&a), s.load_f32s(&b), s.load_f32s(&alpha)),
+            &mut values,
+        );
+        for i in 0..4 {
+            assert_eq!(
+                values[i].to_bits(),
+                lerp_f32(a[i], b[i], alpha[i]).to_bits()
+            );
+        }
+        assert_eq!(
+            values.map(f32::to_bits),
+            [1000.0f32, -0.0, 1.0, -1.5].map(f32::to_bits)
+        );
+        for w in [-0.0, 0.0] {
+            assert_eq!(
+                quat_drop_canonical(Quat::from_xyzw(1.0, 0.0, 0.0, w), DroppedAxis::W),
+                [1.0, 0.0, 0.0]
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_positive_interval_keeps_angular_velocity() {
+        let omega = |dt| {
+            quat_nlerp_with_angular_velocity(
+                Quat::IDENTITY,
+                Quat::from_xyzw(0.0, 0.0, 1.0, 0.0),
+                0.5,
+                dt,
+            )
+            .1
+        };
+        assert_eq!(omega(1e-15), Vec3::Z * 4e15);
+        assert_eq!(omega(0.0), Vec3::ZERO);
+        assert_eq!(omega(f32::NAN), Vec3::ZERO);
+    }
+
+    #[test]
+    fn large_lengths_and_dual_components_stay_representable() {
+        for value in [1e-30, 1e20, f32::MAX] {
+            assert_eq!(vec3_length(Vec3::X * value), value);
+        }
+        assert_eq!(vec3_length(Vec3::ZERO), 0.0);
+        let dq = dual_quat_from_tr(Vec3::splat(f32::MAX), Quat::from_xyzw(0.5, 0.5, 0.5, 0.5));
+        assert!(dq.dual.is_finite());
+        assert_eq!(dq.dual.w, -0.75 * f32::MAX);
+    }
 }
