@@ -40,7 +40,8 @@ fn buffers(path: &Path, root: &Path, doc: &mut ::gltf::Gltf) -> Result<Vec<Vec<u
                 let (_, b64) = uri
                     .split_once(";base64,")
                     .ok_or("expected base64 data URI")?;
-                base64::decode(b64)?
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.decode(b64)?
             }
             Source::Uri(uri) => {
                 let file = path

@@ -250,11 +250,12 @@ impl Export<'_> {
         clip.save(self.out)?;
         let filename = format!("{}.sclip", clip.name);
         let hash = Sha256::digest(fs::read(self.out.join(&filename))?);
+        let sha256: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         let entry = json!({
             "source":source, "animation":label, "joint_names":names,
             "clip":clip.name, "file":filename, "joint_count":clip.n,
             "frame_count":clip.frames, "sample_rate":30, "rig_height_m":height,
-            "meters_per_unit":scale, "contacts":clip.contacts, "sha256":format!("{hash:x}")
+            "meters_per_unit":scale, "contacts":clip.contacts, "sha256":sha256
         });
         eprintln!(
             "import {} ({} joints, {} frames, {:.3} m)",

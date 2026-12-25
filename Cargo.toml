@@ -35,7 +35,7 @@ rayon = "1.12"
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 criterion = { version = "0.8", default-features = false, features = ["plotters", "cargo_bench_support"] }
 proptest = "1.12"
-wasm-bindgen = "0.2.130"
+wasm-bindgen = "0.2.131"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -16,7 +16,7 @@ gltf-fixtures = ["dep:gltf", "dep:base64", "dep:serde_json"]
 prepose = { workspace = true, features = ["std", "bytemuck", "serde"] }
 prepose-cook = { workspace = true }
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"], optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 serde_json = { version = "1", optional = true }
 glam = { workspace = true, features = ["std"] }
 verim = { workspace = true, features = ["std"] }
