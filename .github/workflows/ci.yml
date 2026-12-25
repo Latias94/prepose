@@ -65,7 +65,7 @@ jobs:
                   website=true; rust=true; wasm=true ;;
                 *.md|LICENSE-*|.github/dependabot.yml) ;;
                 crates/prepose-bench/*|scripts/run_wasi_parity.mjs) rust=true; wasm=true ;;
-                fuzz/*|shootout/*|scripts/fetch_corpora.py|scripts/generate_fuzz_seeds.py) rust=true ;;
+                crates/prepose-baozi/*|fuzz/*|shootout/*|scripts/fetch_corpora.py|scripts/generate_fuzz_seeds.py) rust=true ;;
                 *) rust=true; wasm=true ;;
               esac
             done < "$RUNNER_TEMP/paths"
@@ -82,7 +82,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - run: cargo fmt --all -- --check
+      - run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/prepose-baozi/Cargo.toml -- --check
       - run: |
           python3 -B scripts/build_wasm_sandbox.py --self-test
           python3 -B scripts/check_determinism_hygiene.py
@@ -96,7 +98,9 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny
-      - run: cargo deny check
+      - run: |
+          cargo deny check
+          cargo deny --manifest-path crates/prepose-baozi/Cargo.toml --locked --config deny.toml check
 
   lint-and-docs:
     needs: preflight
@@ -130,6 +134,11 @@ jobs:
         run: |
           cargo check --locked --manifest-path shootout/rust-runner/Cargo.toml --all-targets
           cargo test --locked --manifest-path gpu-verify/Cargo.toml wgsl_shaders_parse_and_validate_with_naga
+      - name: Verify prepose-baozi bridge crate
+        run: |
+          cargo clippy --locked --manifest-path crates/prepose-baozi/Cargo.toml --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --manifest-path crates/prepose-baozi/Cargo.toml --no-deps
+          cargo test --locked --manifest-path crates/prepose-baozi/Cargo.toml
 
   msrv:
     needs: preflight
@@ -161,6 +170,11 @@ jobs:
           cargo check --locked -p prepose-bench --all-targets
           cargo check --locked -p prepose-sandbox --lib
           cargo check --locked -p prepose-sandbox --lib --target wasm32-unknown-unknown
+      - uses: ./.github/actions/install-rust
+        with:
+          toolchain: '1.97.0'
+          cache: 'false'
+      - run: cargo check --locked --manifest-path crates/prepose-baozi/Cargo.toml --lib
 
   no-std-and-wasm:
     needs: preflight

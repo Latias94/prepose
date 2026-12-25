@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added standalone `prepose-baozi` bridge crate (`crates/prepose-baozi`, excluded from the root workspace to keep core crates at MSRV 1.85 with zero parser dependencies) targeting `baozi` `0.3`: animation-only conditioning (`NormalizeVrm`, `SanitizeAnimations::for_character`, `BakeEulerRotations::with_approximate_extrapolation`), meter-unit normalization, strict/lossy `nodes_preorder()` `RawSkeleton` extraction, TRS/CubicSpline/morph/marker `RawClip` conversion, quaternion & clock hygiene, `prepose`-side root-motion extraction, and end-to-end `baozi-eval` precision regression tests.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

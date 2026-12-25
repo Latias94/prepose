@@ -7,6 +7,7 @@ members = [
     "crates/prepose-sandbox",
 ]
 exclude = [
+    "crates/prepose-baozi",
     "fuzz",
     "gpu-verify",
     "shootout/rust-runner",

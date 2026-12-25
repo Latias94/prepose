@@ -1,0 +1,38 @@
+[package]
+name = "prepose-baozi"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+authors = ["Latias94"]
+repository = "https://github.com/Latias94/prepose"
+homepage = "https://frankorz.com/prepose/"
+documentation = "https://docs.rs/prepose-baozi"
+description = "Thin baozi-to-prepose-cook bridge for conditioning and converting baozi::Scene rigs and animations into RawSkeleton and RawClip."
+keywords = ["animation", "baozi", "compression", "skeletal", "gamedev"]
+categories = ["game-development", "compression", "mathematics"]
+readme = "../../README.md"
+
+[workspace]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+prepose = { version = "0.2.0", path = "../prepose", default-features = false, features = ["std"] }
+prepose-cook = { version = "0.2.0", path = "../prepose-cook", default-features = false }
+glam = { version = "0.34", default-features = false, features = ["std"] }
+baozi = { version = "0.3", default-features = false, features = ["postprocess"] }
+
+[dev-dependencies]
+baozi = { version = "0.3", default-features = false, features = ["format-gltf", "format-vrm", "postprocess", "eval"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
