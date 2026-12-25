@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "prepose"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "verim",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "prepose-baozi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baozi",
  "glam",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "prepose-cook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "prepose",

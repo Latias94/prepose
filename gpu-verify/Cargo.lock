@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "prepose"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "prepose-cook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "prepose",

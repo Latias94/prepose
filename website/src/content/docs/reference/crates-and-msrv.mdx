@@ -1,15 +1,15 @@
 ---
 title: Crates and MSRV
-description: Select runtime, offline and development crates for v0.2.0.
+description: Select runtime, offline and development crates for v0.3.0.
 ---
 | Crate | Minimum Rust | Role |
 | --- | --- | --- |
 | [prepose](https://docs.rs/prepose) | 1.85 | `#![no_std]` runtime with optional owned storage and default `std` |
 | [prepose-cook](https://docs.rs/prepose-cook) | 1.85 | Standard-library compressor with optional Rayon |
-| `prepose-baozi` | 1.97 | Standalone `baozi 0.3` scene-to-`RawSkeleton`/`RawClip` bridge (excluded from root workspace) |
+| [prepose-baozi](https://docs.rs/prepose-baozi) | 1.97 | Standalone `baozi 0.3.1` scene-to-`RawSkeleton`/`RawClip` bridge (excluded from root workspace) |
 | `prepose-bench` | 1.89 | Unpublished integration tests, allocator checks and Criterion |
 | `prepose-sandbox` | 1.89 | Unpublished `wasm-bindgen` browser demo |
 
-The workspace uses edition 2024, `glam` 0.34 and the `verim` 0.3 deterministic math layer. The package release is v0.2.0 and its container is `pclip` v0.1. Check both version fields when exchanging assets.
+The workspace uses edition 2024, `glam` 0.34 and the `verim` 0.3 deterministic math layer. The package release is v0.3.0 and its container is `pclip` v0.1. Check both version fields when exchanging assets.
 
 Start with [installation](../../getting-started/installation/) or inspect [the feature graph](../../getting-started/feature-flags/). For a bare target, build the runtime package separately from tools that require `std`.

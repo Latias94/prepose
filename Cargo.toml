@@ -14,7 +14,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
@@ -25,8 +25,8 @@ keywords = ["animation", "compression", "skeletal", "simd", "gamedev"]
 categories = ["game-development", "compression", "mathematics", "no-std"]
 
 [workspace.dependencies]
-prepose = { version = "0.2.0", path = "crates/prepose", default-features = false }
-prepose-cook = { version = "0.2.0", path = "crates/prepose-cook", default-features = false }
+prepose = { version = "0.3.0", path = "crates/prepose", default-features = false }
+prepose-cook = { version = "0.3.0", path = "crates/prepose-cook", default-features = false }
 verim = { version = "0.3", default-features = false }
 glam = { version = "0.34", default-features = false, features = ["nostd-libm"] }
 bytemuck = { version = "1.25", default-features = false, features = ["derive"] }

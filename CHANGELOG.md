@@ -7,13 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 ### Changed
 
-- Upgraded `verim` to `0.3.0` for cross-ISA deterministic SIMD math.
+- Upgraded `verim` to `0.3.0` for cross-ISA deterministic SIMD math (`prepose::math` re-exports `SimdLevel`, `SimdMode`, and `DeterministicFpGuard`).
+- Unified crates.io package pages for `prepose` and `prepose-cook` to render the repository root `README.md` with absolute links.
 
 ### Added
 
-- Added standalone `prepose-baozi` bridge crate (`crates/prepose-baozi`, excluded from the root workspace to keep core crates at MSRV 1.85 with zero parser dependencies) targeting `baozi` `0.3`: animation-only conditioning (`NormalizeVrm`, `SanitizeAnimations::for_character`, `BakeEulerRotations::with_approximate_extrapolation`), meter-unit normalization, strict/lossy `nodes_preorder()` `RawSkeleton` extraction, TRS/CubicSpline/morph/marker `RawClip` conversion, quaternion & clock hygiene, `prepose`-side root-motion extraction, and end-to-end `baozi-eval` precision regression tests.
+- Added standalone `prepose-baozi` crate (`crates/prepose-baozi`, MSRV `1.97`, excluded from the root workspace so `prepose` and `prepose-cook` remain `#![no_std]` and MSRV `1.85`) bridging `baozi` `0.3.1` scenes to `(RawSkeleton, Vec<RawClip>)` with animation-only conditioning (`NormalizeVrm`, `SanitizeAnimations::for_character`, `BakeEulerRotations::with_approximate_extrapolation`), meter-unit normalization, strict/lossy matrix TRS extraction, quaternion and clock hygiene, morph/marker preservation, and `prepose`-side root-motion extraction.
 
 ## [0.2.0] - 2026-12-25
 

@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "prepose"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "prepose-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "prepose-cook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "prepose",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "prepose-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "glam",

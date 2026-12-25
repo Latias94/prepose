@@ -1,6 +1,6 @@
 [package]
 name = "prepose-baozi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.97"
@@ -20,8 +20,8 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-prepose = { version = "0.2.0", path = "../prepose", default-features = false, features = ["std"] }
-prepose-cook = { version = "0.2.0", path = "../prepose-cook", default-features = false }
+prepose = { version = "0.3.0", path = "../prepose", default-features = false, features = ["std"] }
+prepose-cook = { version = "0.3.0", path = "../prepose-cook", default-features = false }
 glam = { version = "0.34", default-features = false, features = ["std"] }
 baozi = { version = "0.3.1", default-features = false, features = ["postprocess"] }
 

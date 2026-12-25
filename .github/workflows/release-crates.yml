@@ -79,7 +79,9 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: nextest
-      - run: cargo fmt --all -- --check
+      - run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/prepose-baozi/Cargo.toml -- --check
       - run: python3 -B scripts/check_determinism_hygiene.py
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo nextest run --locked --profile ci --workspace --all-features
@@ -88,6 +90,12 @@ jobs:
       - run: cargo test --locked --doc --workspace --all-features
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
       - run: cargo package --locked --registry crates-io -p prepose -p prepose-cook
+      - name: Verify and package standalone prepose-baozi bridge crate
+        run: |
+          cargo clippy --locked --manifest-path crates/prepose-baozi/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path crates/prepose-baozi/Cargo.toml
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --manifest-path crates/prepose-baozi/Cargo.toml --no-deps
+          cargo package --list --locked --manifest-path crates/prepose-baozi/Cargo.toml
 
   publish-crates:
     needs: verify
@@ -129,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           version=${TAG#v}
-          crates=(prepose prepose-cook)
+          crates=(prepose prepose-cook prepose-baozi)
           : > "$RUNNER_TEMP/missing-crates"
           request=(curl -sSL --retry 4 --retry-all-errors --max-time 30
             -A "prepose-release (https://github.com/$GITHUB_REPOSITORY)")
@@ -178,7 +186,11 @@ jobs:
               echo "::error::Tag $TAG no longer identifies $COMMIT"
               exit 1
             fi
-            cargo publish --locked -p "$crate" --registry crates-io
+            if [[ "$crate" == prepose-baozi ]]; then
+              cargo publish --locked --manifest-path crates/prepose-baozi/Cargo.toml --registry crates-io
+            else
+              cargo publish --locked -p "$crate" --registry crates-io
+            fi
             index="https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate"
             deadline=$((SECONDS + 300))
             while true; do
