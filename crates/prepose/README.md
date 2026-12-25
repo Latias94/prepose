@@ -4,8 +4,8 @@ Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, cross-ISA bit-exact determin
 
 [![Crates.io](https://img.shields.io/crates/v/prepose.svg)](https://crates.io/crates/prepose)
 [![docs.rs](https://docs.rs/prepose/badge.svg)](https://docs.rs/prepose)
-[![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-latias94.github.io-0891b2.svg)](https://latias94.github.io/prepose/)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-frankorz.com-0891b2.svg)](https://frankorz.com/prepose/)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/Latias94/prepose/blob/main/LICENSE-MIT)
 
 - **Zero hot-path allocations**: Every runtime operation (`ClipView::parse`, `DatabaseView`, `sample_*`, `PoseBlender`, `validate_binding_ref`, `local_to_*`) runs on caller-owned stack or arena slices (`#![no_std]` without `alloc`).
 - **5-backend bit-exact determinism**: `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` via `verim` (zero FMA, zero transcendentals, exact IEEE-754 `div`/`sqrt`).
@@ -22,4 +22,4 @@ Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, cross-ISA bit-exact determin
 | `bytemuck` | No | Derives `Pod`/`Zeroable` on `Transform`, `TrBlock8`, `ScaleBlock8`, `BoundingSphere`, and `DualQuat`. |
 | `serde` | No | Derives `Serialize`/`Deserialize` on value/config types (`Transform`, `SampleTime`, `RootTime`, `ValidationLimits`, `BoundingSphere`, `DualQuat`). |
 
-See the [repository README](https://github.com/Latias94/prepose), runnable examples, and [documentation site](https://latias94.github.io/prepose/) for guides and benchmarks.
+See the [repository README](https://github.com/Latias94/prepose), runnable examples, and [documentation site](https://frankorz.com/prepose/) for guides and benchmarks.

@@ -19,7 +19,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.85"
 authors = ["Latias94"]
 repository = "https://github.com/Latias94/prepose"
-homepage = "https://latias94.github.io/prepose/"
+homepage = "https://frankorz.com/prepose/"
 keywords = ["animation", "compression", "skeletal", "simd", "gamedev"]
 categories = ["game-development", "compression", "mathematics", "no-std"]
 

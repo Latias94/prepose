@@ -2,9 +2,9 @@
 //! streaming database packer, and real-decode certifier targeting the [`prepose`] `pclip`
 //! v0.1 and `PDB0`/`PBCK` formats.
 //!
-//! [Documentation](https://latias94.github.io/prepose/) ·
-//! [Cooking & precision guide](https://latias94.github.io/prepose/guides/cooking-and-precision/) ·
-//! [Streaming database guide](https://latias94.github.io/prepose/guides/streaming-database/)
+//! [Documentation](https://frankorz.com/prepose/) ·
+//! [Cooking & precision guide](https://frankorz.com/prepose/guides/cooking-and-precision/) ·
+//! [Streaming database guide](https://frankorz.com/prepose/guides/streaming-database/)
 //!
 //! `prepose-cook` accepts pure in-memory slices ([`RawSkeleton`] and [`RawClip`]) with zero
 //! DCC parser dependencies. Final emitted bytes are parsed and decoded through the real

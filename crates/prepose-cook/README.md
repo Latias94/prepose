@@ -4,8 +4,8 @@ Deterministic offline skeletal animation compressor, normalized V2 bit-rate opti
 
 [![Crates.io](https://img.shields.io/crates/v/prepose-cook.svg)](https://crates.io/crates/prepose-cook)
 [![docs.rs](https://docs.rs/prepose-cook/badge.svg)](https://docs.rs/prepose-cook)
-[![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-latias94.github.io-0891b2.svg)](https://latias94.github.io/prepose/)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-frankorz.com-0891b2.svg)](https://frankorz.com/prepose/)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/Latias94/prepose/blob/main/LICENSE-MIT)
 
 - **Pure in-memory input**: Zero DCC parser dependencies (`RawSkeleton` + `RawClip` accept uniform or sparse `Linear` / `Step` / `CubicSpline` tracks).
 - **Layered precision budgets**: `StandardLimb` (0.1 mm), `PrecisionContact` (0.01 mm for feet/pelvis), `SocketAttachment` (enlarged weapon/eye/camera shell), and `Cosmetic` (1.0 mm) evaluated under a continuous-sphere spectral error bound.
@@ -14,4 +14,4 @@ Deterministic offline skeletal animation compressor, normalized V2 bit-rate opti
 - **Real runtime certification**: Final bytes are validated and decoded through `prepose::ClipView::parse` and `prepose::local_to_model` before returning `PrecisionOutcome::Certified`.
 - **Deterministic parallelism**: `rayon` (enabled by default) produces 100% byte-identical output to single-threaded builds (`--no-default-features`).
 
-See the [repository README](https://github.com/Latias94/prepose), [`examples/`](examples), and [documentation site](https://latias94.github.io/prepose/) for usage and tuning guides.
+See the [repository README](https://github.com/Latias94/prepose), [`examples/`](https://github.com/Latias94/prepose/tree/main/crates/prepose-cook/examples), and [documentation site](https://frankorz.com/prepose/) for usage and tuning guides.

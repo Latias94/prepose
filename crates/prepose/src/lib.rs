@@ -3,9 +3,9 @@
 //! databases (`PDB0`/`PBCK`), root motion, scalar curves, WebGPU compute shaders, and
 //! fast-path LOD forward kinematics.
 //!
-//! [Documentation](https://latias94.github.io/prepose/) ·
-//! [Live WASM sandbox](https://latias94.github.io/prepose/sandbox/) ·
-//! [C++ Shootout](https://latias94.github.io/prepose/benchmarks/cpp-shootout/) ·
+//! [Documentation](https://frankorz.com/prepose/) ·
+//! [Live WASM sandbox](https://frankorz.com/prepose/sandbox/) ·
+//! [C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) ·
 //! [Repository](https://github.com/Latias94/prepose)
 //!
 //! `prepose` sits upstream of downstream pose post-processing solvers such as

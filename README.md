@@ -7,11 +7,11 @@
 [![CI](https://github.com/Latias94/prepose/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/prepose/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/prepose.svg)](https://crates.io/crates/prepose)
 [![docs.rs](https://docs.rs/prepose/badge.svg)](https://docs.rs/prepose)
-[![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-latias94.github.io-0891b2.svg)](https://latias94.github.io/prepose/)
+[![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-frankorz.com-0891b2.svg)](https://frankorz.com/prepose/)
 [![MSRV: 1.85](https://img.shields.io/badge/MSRV-1.85-orange.svg)](#workspace-crates--msrv)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-[Live WASM Sandbox](https://latias94.github.io/prepose/sandbox/) · [Quick Start](#quick-start) · [Examples](#runnable-examples) · [36-Clip C++ Shootout](https://latias94.github.io/prepose/benchmarks/cpp-shootout/) · [Documentation](https://latias94.github.io/prepose/)
+[Live WASM Sandbox](https://frankorz.com/prepose/sandbox/) · [Quick Start](#quick-start) · [Examples](#runnable-examples) · [36-Clip C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) · [Documentation](https://frankorz.com/prepose/)
 
 Built as the upstream companion to [`afterpose`](https://github.com/Latias94/afterpose) (IK, inertialization, foot-planting, spring bone, motion matching, and humanoid retargeting), sharing an ABI-identical 48-byte `Transform` and zero-staging-buffer `PoseWriter` handoff.
 
@@ -118,7 +118,7 @@ Paired comparison against **ACL 2.2.99** & **ozz-animation 0.17.0** across **36 
 | **ACL 2.2** (C++ `-O3`, NEON) | **523,829** | **12.31×** | **157.5 ns** | **204.7 ns** | 0.2391 mm | 33/36 (91.7%) |
 | **ozz-animation** (C++ Release, scalar on ARM64) | 1,130,781 | 5.70× | 813.9 ns | 7,566.5 ns | 3.5161 mm | 0/36 (0%) |
 
-On the 65-joint humanoid stress clip (`humanoid_65j_120f`), safe Rust `prepose` decodes sequentially in **474.0 ns** (`1.27×` of C++ unsafe-NEON ACL `371.9 ns`, `2.0×` faster than ozz `942.3 ns`) and beats ACL 2.2 on animated single-joint queries (**`28.7–28.9 ns`** vs. **`29.9 ns`**). See the full [C++ Shootout](https://latias94.github.io/prepose/benchmarks/cpp-shootout/) and [`shootout/`](shootout/README.md) for per-clip breakdowns and reproduction scripts.
+On the 65-joint humanoid stress clip (`humanoid_65j_120f`), safe Rust `prepose` decodes sequentially in **474.0 ns** (`1.27×` of C++ unsafe-NEON ACL `371.9 ns`, `2.0×` faster than ozz `942.3 ns`) and beats ACL 2.2 on animated single-joint queries (**`28.7–28.9 ns`** vs. **`29.9 ns`**). See the full [C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) and [`shootout/`](shootout/README.md) for per-clip breakdowns and reproduction scripts.
 
 ---
 
@@ -265,7 +265,7 @@ cargo bench -p prepose-bench --bench pipeline
 cargo bench -p prepose-bench --bench crowd
 ```
 
-See [`SCOPE.md`](SCOPE.md) for explicit non-goals, [`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor & release checklists, and the [documentation site](https://latias94.github.io/prepose/) for wire-format details and the live WebAssembly sandbox.
+See [`SCOPE.md`](SCOPE.md) for explicit non-goals, [`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor & release checklists, and the [documentation site](https://frankorz.com/prepose/) for wire-format details and the live WebAssembly sandbox.
 
 ---
 
