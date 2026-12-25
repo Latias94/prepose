@@ -75,7 +75,7 @@ For bare `#![no_std]` targets with zero heap allocations:
 
 ```toml
 [dependencies]
-prepose = { version = "0.1", default-features = false }
+prepose = { version = "0.2", default-features = false }
 ```
 
 The workspace configures `glam` `0.34` with `default-features = false, features = ["nostd-libm"]` — keeping `#![no_std]` builds clean without forcing `glam/libm` or `glam/scalar-math` onto host renderers.

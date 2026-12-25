@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
 ### Added
 
 - Added `prepose_cook::diagnose_clip` and `diagnose_clip_with_velocity_threshold` to report hemisphere flips, negative scale axes, degenerate bones, static tails, non-unit quaternions and root velocity spikes through `AssetReport`, `AssetDiagnostic` and `AssetDiagnosticKind`.

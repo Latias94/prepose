@@ -14,7 +14,7 @@ description: Configure prepose for a bare runtime, a heap-backed host or an offl
 
 ```toml
 [dependencies]
-prepose = { version = "0.1", default-features = false }
+prepose = { version = "0.2", default-features = false }
 ```
 
 Add `features = ["alloc"]` if the platform supplies an allocator without `std`. Cargo unifies features across normal dependencies. A tool linking the cooker will enable the standard library for the runtime in that build. Check the game target separately.
