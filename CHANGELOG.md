@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `prepose_cook::diagnose_clip` and `diagnose_clip_with_velocity_threshold` to report hemisphere flips, negative scale axes, degenerate bones, static tails, non-unit quaternions and root velocity spikes through `AssetReport`, `AssetDiagnostic` and `AssetDiagnosticKind`.
+- Added `prepose_cook::plan_database_budget` to select a `PDB0` anchor stride and `PBCK` page size under a `DatabaseBudget` and return predicted sizes in `DatabaseBudgetPlan`.
+- Added the `large_db` benchmark for 100,000 frames across 250 clips, including cook, pack and certification time and random sampling at 0%, 25% and 50% simulated misses.
+- Added the `gpu_stress` example to measure decode and BFSL FK for up to 50,000 instances on Metal and Vulkan and compare sampled results against CPU output.
+- Extended five-backend parity coverage with explicit `DatabaseView::with_simd_mode` checks for pose and velocity bits in `FullResident` and `HotFallback` modes.
+- Added zero-allocation tests for `PDB0` and `PBCK` parsing, streaming sampling, page eviction and remounting across segment boundaries.
+- Added `parse_database_and_chunks` and `cook_arbitrary_clip` alongside `parse_and_sample` in `fuzz/`.
+
+### Changed
+
+- Optimized bit extraction, SIMD rotation batches and pose-only scratch storage, reducing random pose decode time by 10.9%, sequential decode time by 7.7% and constant joint query time by 8.7% on the 65-joint benchmark.
+- Upgraded `verim` to `0.2.0` for deterministic SIMD math.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

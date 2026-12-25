@@ -29,3 +29,17 @@ Match `glam` versions, parent ordering, coordinate conventions, joint counts, an
 ## Feed a transition
 
 At the cut, call `sample_with_velocity` for the incoming pose and parent-frame linear and angular velocities. Use `sample_smoothed_velocity` with a positive logical-frame radius when compression noise dominates. Save the outgoing solved pose and velocity in the same coordinate convention. Pass the differences to the host's inertialization stage, then solve procedural contacts. A derivative of an individual source clip omits changing layer weights and solver corrections. Estimate the outgoing velocity from solved history when those contributions matter.
+
+## Budget for decoding and verify replay
+
+The combined `prepose` + `afterpose` crowd run exercised **1,144 characters**. A **600-tick replay** of the combined pipeline showed **0-bit deviation** across four ISA configurations, `aarch64 NEON == x86_64 AVX2 == wasm32 Scalar4 == wasm32 Wasm128`.
+
+For a [deterministic replay](../../concepts/determinism-and-simd/), enter `DeterministicFpGuard` once per worker per tick and replay the same sample times, layer order and solver inputs. Keep the guard active through the handoff.
+
+The [v0.2 decode measurements](../../benchmarks/benchmarks/) isolate the cost before the solver. The pose benchmarks write `AoSoA<8>` for a 65-joint rig. The single-joint query reads constant joint 37. Measure the writer, FK and solver separately when budgeting a complete character update.
+
+| Criterion benchmark | Before | v0.2 | Change |
+| --- | ---: | ---: | ---: |
+| `sample_pose_random_scrub` | 520.4 ns | **463.6 ns** | -10.9% |
+| `sample_pose_sequential` | 515.3 ns | **475.8 ns** | -7.7% |
+| `sample_joint_o1` | 11.92 ns | **10.88 ns** | -8.7% |

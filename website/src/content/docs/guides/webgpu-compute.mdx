@@ -1,6 +1,6 @@
 ---
 title: WebGPU WGSL compute pipeline
-description: Normative Mega-SSBO WGSL decode and BFSL depth-bucketed GPU FK compute shaders verified against CPU on Apple Metal.
+description: Run WGSL decode and BFSL forward kinematics on Metal and Vulkan, with CPU checks and timings up to 50,000 instances.
 ---
 
 Because `pclip` v0.1 stores every clip container as a 16-byte-aligned little-endian `u32` word stream (with `u32`-word-addressed sections), uses a dual-`u32` LSB bit reader (zero `u64` ops), and emits optional `BFSL` depth-bucketed FK schedules, raw validated `pclip` bytes upload directly into a single **WebGPU Mega-SSBO** (`clip_word_offset % 4 == 0`) with zero CPU decompression or repacking.
@@ -13,7 +13,7 @@ Because `pclip` v0.1 stores every clip container as a 16-byte-aligned little-end
 - `prepose::shaders::PCLIP_FK_BFSL_WGSL` ([`pclip_fk_bfsl.wgsl`](https://github.com/Latias94/prepose/blob/main/crates/prepose/shaders/pclip_fk_bfsl.wgsl)): Depth-bucketed compute FK driven by the `BFSL` metadata TLV — when the host supplies matching parent indices (strictly shallower parents before children), disjoint per-instance output ranges, and dispatches one pass per depth (`0..=max_depth`), each level executes with zero data races, supporting both `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), emitting model and GPU skinning `mat4x4<f32>` palettes.
 - POD ABI structs: `GpuDecodeInstance` and `GpuFkLevelParams`.
 
-> **WebGPU limit chunking:** When batching large crowds, respect `adapter.limits().max_compute_workgroups_per_dimension` (default `65,535` along the `Y` instance axis) and `max_storage_buffer_binding_size` (default `128 MiB`, lower than CPU `ValidationLimits::max_bytes` `256 MiB`) by splitting dispatches into chunks with adjusted `pose_offset` and pool bindings.
+> **WebGPU limit chunking:** When batching large crowds, respect `adapter.limits().max_compute_workgroups_per_dimension` (default `65,535` along the `Y` instance axis) and `max_storage_buffer_binding_size` (default `128 MiB`, lower than CPU `ValidationLimits::max_bytes` `256 MiB`) by splitting dispatches into chunks with matching `GpuDecodeInstance::out_pose_offset`, `GpuFkLevelParams::pose_offset` and pool bindings.
 
 ## Real GPU parity verification (Apple M4 Pro · Metal · `wgpu 31`)
 
@@ -32,8 +32,22 @@ The standalone [`gpu-verify/`](https://github.com/Latias94/prepose/tree/main/gpu
 
 **Batched Metal dispatch:** 1,000 instances (33,132 joints) decoded in one compute pass in **`1.07 ms`** (submit through GPU completion, excluding readback).
 
+## 50,000-instance GPU stress test
+
+[`gpu_stress.rs`](https://github.com/Latias94/prepose/blob/main/gpu-verify/examples/gpu_stress.rs) runs a rigid 24-joint character at three crowd sizes. At 50,000 instances it processes **1.2 million joints** and uses **231.6 MB** across nine storage buffers. Each model or skin matrix buffer occupies 76.8 MB, within the portable 128 MiB limit per binding.
+
+| GPU and API | 1k combined | 10k combined | 50k combined | 50k decode | 50k BFSL FK |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apple M4 Pro (Metal) | 0.756 ms | 0.845 ms | **3.484 ms** | 1.587 ms | 2.085 ms |
+| NVIDIA GeForce RTX 4090 (Vulkan) | 0.166 ms | 0.261 ms | **0.843 ms** | 0.339 ms | 0.647 ms |
+
+Each cell is the median of nine **submit + wait** runs after warm-up. Recording commands, uploading inputs and reading back results are outside the timer. The combined run submits decode and all BFSL levels together. The last two columns time separate submissions, so adding them would count submission and wait overhead twice.
+
+For each crowd size, a separate verification pass clears outputs, reruns the combined commands and compares 12 sampled poses against CPU `FullAffine` results. The samples include interpolation across frames 15–16, 31–32 and the 40–0 loop seam. Maximum absolute skinning matrix error on the sampled frames was **`< 1.3e-6`**.
+
 ## Reproduce locally
 
 ```sh
 cargo test --manifest-path gpu-verify/Cargo.toml -- --nocapture
+cargo run --release --manifest-path gpu-verify/Cargo.toml --example gpu_stress
 ```

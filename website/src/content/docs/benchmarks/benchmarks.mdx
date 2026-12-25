@@ -1,25 +1,32 @@
 ---
 title: Measured performance
-description: Apple Silicon kernel latencies, cold-cache crowd scaling, offline cook times and frozen compression baselines.
+description: Compare v0.2 decode latency, CPU crowds, streaming banks and GPU timings on Metal and Vulkan.
 ---
 
-The [v0.1 measurements](https://github.com/Latias94/prepose#measured-performance--compression) run on Apple Silicon (`release` profile, 100% safe Rust, `#![forbid(unsafe_code)]`, 5-backend bit-exact deterministic). Read alongside the [C++ comparison](../cpp-shootout/) for paired numbers against ACL 2.2 and ozz-animation on identical binary clips.
+## v0.2 decode latency
 
-## Single-character kernels (65 joints, 120 frames @ 30 Hz)
+These paired Criterion measurements use the same 65-joint, 120-frame humanoid at 30 Hz before and after the decoder changes. The decoder now reads fields from a byte-aligned cursor, batches common XYZ rotations with SIMD and skips velocity scratch work for pose-only queries.
 
-| Operation | Criterion Estimate | Work |
+| Criterion benchmark | Before | v0.2 | Change |
+| --- | ---: | ---: | ---: |
+| `sample_pose_random_scrub` | 520.4 ns | **463.6 ns** | -10.9% |
+| `sample_pose_sequential` | 515.3 ns | **475.8 ns** | -7.7% |
+| `sample_joint_o1` | 11.92 ns | **10.88 ns** | -8.7% |
+
+Both pose tests decode into `AoSoA<8>` without a playback cursor. The `O(1)` test queries constant joint 37. For an attachment in world space, budget for ancestor FK as well. The [C++ comparison](../cpp-shootout/) measures animated joints and whole clips in a separate harness.
+
+## Other single-character kernels
+
+These [v0.1 reference measurements](https://github.com/Latias94/prepose#measured-performance--compression) use the 65-joint rig on Apple Silicon in release mode.
+
+| Operation | Criterion estimate | Work |
 | --- | ---: | --- |
-| `sample_joint` | **12.6 ns** | $O(1)$ constant joint 37 (`28.7 ns` on animated tracks) |
 | `local_to_model_lod` | **165.5 ns** | 17 active joints (`0..=16`) with compiled ancestors |
 | `PoseBlender::blend_layers` | **388.9 ns** | Four layers, NEON Auto, **8.5×** vs Scalar4 (`3.31 µs`) |
-| `sample_pose`, random scrub | **528.2 ns** | Stateless Motion Matching seeks (4/8-wide SIMD, zero redundant re-norm) |
 | `sample_pose_writer` | **528.3 ns** | Direct AoS `[Transform]` sink, zero staging copy |
-| `sample_pose`, sequential | **541.8 ns** | Stateless linear decode — zero seek penalty |
 | `sample_with_velocity` | **618.8 ns** | Full pose plus analytic linear & spatial angular velocity |
 | `local_to_skinning_matrices` | **950.5 ns** | 65 joints and full `Mat4` palette |
 | `local_to_dual_quats` | **2.98 µs** | Rigid checks and signed continuity |
-
-Random and sequential estimates stay flat (`528.2` vs `541.8 ns`, Criterion slope estimates), confirming stateless seeking. For a single attachment, `sample_joint` returns a local transform; add ancestor FK when budgeting its world position.
 
 ## Cold-cache crowd scaling (single CPU core)
 
@@ -32,6 +39,25 @@ To avoid L1-cache illusions, `benches/crowd.rs` streams from a **2.08 MB bank of
 | 2,000 | **12.29 ms/frame** (162.7 K/s) | **4.81 ms/frame** (416.0 K/s) |
 
 Deep-chain stress (`256 joints × 1,000 frames`, 33.3 s @ 30 Hz): `sample_pose_random_scrub` takes **2.55 µs**, `local_to_skinning_matrices` takes **3.93 µs**.
+
+## Combined crowd and replay
+
+The [afterpose integration](../../guides/afterpose-integration/) ran `prepose` and `afterpose` together for **1,144 characters**. A **600-tick** replay of the combined pipeline produced **0-bit deviation** across four ISA configurations, `aarch64 NEON == x86_64 AVX2 == wasm32 Scalar4 == wasm32 Wasm128`. The single-core timings above cover `prepose` alone.
+
+## Streaming 100,000 frames
+
+The [`large_db` benchmark](../../guides/streaming-database/) cooked, packed and certified 250 clips of 400 frames each (24 joints) in **1.693 s** (**59,060 frames/s**). Dense clips occupied **15.53 MB**. The default streaming layout used **7.43 MB** resident plus **181 cold pages**. Random sampling took **306.9 ns**, **308.5 ns** and **321.4 ns** at 0%, 25% and 50% simulated misses, respectively, excluding I/O.
+
+## GPU decode and skinning
+
+[`gpu-verify/examples/gpu_stress.rs`](https://github.com/Latias94/prepose/blob/main/gpu-verify/examples/gpu_stress.rs) uses 24 joints per character. At **50,000 instances** that is **1.2 million joints** and **231.6 MB** of SSBO storage. Each result is a median over nine submissions, timing only submit and wait. Combined runs include decode and BFSL FK in one submission. The individual stages were timed independently.
+
+| GPU and API | 1k combined | 10k combined | 50k combined | 50k decode | 50k BFSL FK |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apple M4 Pro (Metal) | 0.756 ms | 0.845 ms | **3.484 ms** | 1.587 ms | 2.085 ms |
+| NVIDIA GeForce RTX 4090 (Vulkan) | 0.166 ms | 0.261 ms | **0.843 ms** | 0.339 ms | 0.647 ms |
+
+The [GPU verification pass](../../guides/webgpu-compute/) compared 12 pose samples per crowd size against CPU results, including both segment boundaries and the loop seam. Maximum absolute skinning matrix error was **`< 1.3e-6`**.
 
 ## Offline cook throughput (`prepose-cook`)
 
@@ -65,6 +91,10 @@ cargo bench -p prepose-bench --bench pipeline
 
 # Cold-cache 500 / 1,000 / 2,000 character crowd & 256-joint deep chain
 cargo bench -p prepose-bench --bench crowd
+
+# Streaming database and native GPU stress tests
+cargo bench -p prepose-bench --bench large_db
+cargo run --release --manifest-path gpu-verify/Cargo.toml --example gpu_stress
 
 # True WebAssembly execution parity (portable Scalar4 and +simd128 Wasm128)
 cargo build -p prepose-bench --no-default-features --bin wasi_parity --target wasm32-wasip1 --release

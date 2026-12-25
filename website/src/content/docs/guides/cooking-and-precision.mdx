@@ -1,8 +1,38 @@
 ---
 title: Cooking and precision
-description: Assign per-bone error budgets and check a real-decode certificate.
+description: Inspect authored keys, assign per-bone error budgets and check a real-decode certificate.
 ---
 `cook(&skeleton, &clip, &config)` takes in-memory data. Convert source coordinates and units first. Parents must precede their children, with `NO_PARENT` for roots. Supply one `RawJointTrack` per joint. Select `SkeletonBindPose` when absent channels should inherit rest values. The default source is identity.
+
+## Inspect the source before cooking
+
+Run `diagnose_clip` before normalization or compression to locate problems in the original asset. It borrows both inputs and returns an `AssetReport` directly. Findings are advisory. An empty report does not guarantee that `cook` will succeed.
+
+```rust
+use prepose_cook::{AssetDiagnostic, AssetReport, RawClip, RawSkeleton, diagnose_clip};
+
+fn inspect(skeleton: &RawSkeleton, clip: &RawClip) {
+    let report: AssetReport = diagnose_clip(skeleton, clip);
+    for AssetDiagnostic { kind, joint, key } in report.diagnostics {
+        eprintln!("{kind:?} at joint {joint:?}, key {key:?}");
+    }
+}
+```
+
+`AssetReport::diagnostics` is a `Vec<AssetDiagnostic>` in stable order, starting with bind transforms, then joint tracks, independent root motion and finally the whole clip. Both `joint` and `key` are zero-based `Option<usize>` indices. Bind findings have no key, independent root motion has no joint, and clip-wide findings have neither.
+
+| `AssetDiagnosticKind` | What triggers the finding |
+| --- | --- |
+| `HemisphereFlip` | Two consecutive rotation keys have a negative dot product on a uniform or sparse linear track. STEP and cubic tracks keep their authored signs. |
+| `NegativeScale` | Any bind or keyed scale axis is negative. Two negative axes still produce one finding for that scale. |
+| `DegenerateBone` | A non-root joint has a finite bind offset at most `1e-6` m long, including zero. |
+| `StaticTail { frames }` | Redundant final frames exceed 25% of the uniform playback grid. `frames` excludes the first occurrence. Transforms, independent root motion and scalar curves must all repeat at `f32` precision. An invalid grid skips this check. |
+| `NonUnitQuaternion` | The squared quaternion length is non-finite or differs from one by more than `1e-4`. |
+| `RootVelocitySpike { speed, median }` | Translation speed exceeds six times the trajectory median. Both values are `f64` in m/s. The key marks the end of the interval. |
+
+The speed check uses independent root motion when present. Otherwise it checks each skeleton root separately. It widens positions to `f64` before subtraction and length calculation, uses authored timestamps for sparse tracks, and skips invalid intervals and non-finite speeds. When the median is zero, every positive speed qualifies.
+
+Use `diagnose_clip_with_velocity_threshold(&skeleton, &clip, multiple)` to change the multiplier. A nonpositive or non-finite `f64` disables only the speed check. Include a wildcard arm when matching the non-exhaustive `AssetDiagnosticKind` enum.
 
 ## Assign a physical budget
 

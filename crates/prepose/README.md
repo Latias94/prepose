@@ -12,7 +12,7 @@ Pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]`, cross-ISA bit-exact determin
 - **Zero hot-path allocations**: Every runtime operation (`ClipView::parse`, `DatabaseView`, `sample_*`, `PoseBlender`, `validate_binding_ref`, `local_to_*`) runs on caller-owned stack or arena slices (`#![no_std]` without `alloc`).
 - **5-backend bit-exact determinism**: `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` via `verim` (zero FMA, zero transcendentals, exact IEEE-754 `div`/`sqrt`).
 - **Cold/hot streaming (`PDB0`/`PBCK`)**: Page bulk transform segments on demand with automatic zero-alloc `HotFallback` when cold chunks are unmounted.
-- **Normative WebGPU WGSL compute (`prepose::shaders`)**: Embedded `pclip_decode.wgsl` and `pclip_fk_bfsl.wgsl` verified against CPU output on native Metal GPUs.
+- **Normative WebGPU WGSL compute (`prepose::shaders`)**: Embedded `pclip_decode.wgsl` and `pclip_fk_bfsl.wgsl` verified against CPU output on native Metal and Vulkan GPUs (up to 50,000 instances / 1.2M joints).
 - **Engine-agnostic & downstream-ready**: 48-byte `Transform` + `PoseWriter` sink for zero-staging-buffer handoff to downstream solvers such as [`afterpose`](https://github.com/Latias94/afterpose).
 
 ## Feature Flags

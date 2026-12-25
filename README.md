@@ -21,10 +21,10 @@ Built as the upstream companion to [`afterpose`](https://github.com/Latias94/aft
 
 - **`pclip` v0.1 Wire Format & `PDB0`/`PBCK` Streaming**: 16-byte-aligned little-endian `u32` word containers (WebGPU Mega-SSBO ready), arbitrary 1-byte-aligned zero-copy `ClipView::parse_with_limits` with strict untrusted-input bounds, CRC32C integrity, `BNDS` per-segment bounding spheres, `BFSL` depth-bucketed GPU FK schedules, and cold/hot tiered streaming banks (`DatabaseView` / `BulkChunkView`, saving ~58% resident RAM with zero-alloc `HotFallback`).
 - **Stateless `O(1)` Random-Access Decompression**: Zero per-instance playback cursors — instant random scrubbing for Motion Matching and rollback netcode, `O(1)` single-joint queries (`sample_joint`), direct `AoSoA<8>` linear-cursor decoding (`sample_pose`), zero-staging-buffer `PoseWriter` sinks, and exact analytic & smoothed parent-frame velocities.
-- **5-Backend Cross-ISA Bit-Exact Determinism**: Zero transcendentals, zero FMA, exact IEEE-754 `div`/`sqrt`, and fixed reduction trees via `verim` guarantee **0-bit deviation** across `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` — verified in real execution across Linux, macOS, Windows, and `wasm32-wasip1` (`node:wasi`, portable `Scalar4` and `+simd128` `Wasm128`) against BLAKE3 golden digest `1010187e21f547d1031e34286b44797b575619a9af9564ca1ea5ef961b49964f`.
+- **5-Backend Cross-ISA Bit-Exact Determinism**: Zero transcendentals, zero FMA, exact IEEE-754 `div`/`sqrt`, and fixed reduction trees via `verim` 0.2 guarantee **0-bit deviation** across `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` — verified in real execution across Linux, macOS, Windows, and `wasm32-wasip1` (`node:wasi`, portable `Scalar4` and `+simd128` `Wasm128`) against BLAKE3 golden digest `1010187e21f547d1031e34286b44797b575619a9af9564ca1ea5ef961b49964f`.
 - **Cache-Friendly `AoSoA<8>` Blending & Zero-Alloc Runtime**: Split `TrBlock8` (224 B) + optional `ScaleBlock8` (96 B) completely skips scale memory for rigid rigs; streaming & batch `PoseBlender` supports per-joint masks, `ClipBinding` coverage masks, threshold rest-pose completion, local & mesh-space additive/subtractive layers, and `DirectionAndLength` root motion blending — verified at **0 heap allocations** on every runtime hot path.
 - **Offline V2 Bit-Rate Optimizer & Additive Base Cooking (`prepose-cook`)**: Layered bone precision presets (`PrecisionContact` ≤ 0.01 mm for feet/pelvis, `StandardLimb` ≤ 0.1 mm, `SocketAttachment` enlarged weapon/camera shell, `Cosmetic` ≤ 1.0 mm), continuous-sphere spectral error bounds, `RawAdditiveBase` / `compute_additive_clip` composed-pose optimization (`6.3×–6.7×` tighter composed additive error), real runtime `f32` `local_to_model` certification, and 100% byte-identical serial vs. `rayon` output.
-- **Fast-Path LOD FK, DQS & Metal-Verified WebGPU Compute**: `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), `CompiledLodMask` ancestor closures, mapped GPU `Mat4`/`Affine3A` palettes, rigid `DualQuat` export, and embedded `#![no_std]` WGSL compute shaders (`prepose::shaders`, verified on Apple Silicon Metal via `wgpu 31` + `naga 31`).
+- **Fast-Path LOD FK, DQS & WebGPU Compute on Metal and Vulkan**: `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), `CompiledLodMask` ancestor closures, mapped GPU `Mat4`/`Affine3A` palettes, rigid `DualQuat` export, and embedded `#![no_std]` WGSL compute shaders (`prepose::shaders`, verified on Apple Metal and NVIDIA Vulkan via `wgpu 31` + `naga 31`).
 
 ---
 
@@ -52,12 +52,12 @@ The minimum supported Rust version (MSRV) is **1.85** (`edition = "2024"`) for `
 | Crate / Tool | Description | `no_std` | `forbid(unsafe)` | MSRV |
 |---|---|:---:|:---:|:---:|
 | [`prepose`](crates/prepose) | Runtime validator (`ClipView`), `PDB0`/`PBCK` streaming database (`DatabaseView`), stateless `O(1)` decompressor, 5-backend `AoSoA<8>` `PoseBlender`, SE(3) root motion, scalar curves, LOD FK/DQS, and embedded WGSL shaders (`prepose::shaders`). | Yes (`no_alloc` hot path) | Yes | `1.85` |
-| [`prepose-cook`](crates/prepose-cook) | Offline canonicalizer, layered V2 bit-rate optimizer, base-pose-aware additive cooker (`compute_additive_clip`), `PDB0`/`PBCK` database builder (`build_database`), `BNDS`/`BFSL` emitter, and real-decode certifier. | `std` (optional `rayon`) | Yes | `1.85` |
+| [`prepose-cook`](crates/prepose-cook) | Asset inspection (`diagnose_clip`), layered V2 bit-rate optimization, additive cooking (`compute_additive_clip`), `PDB0`/`PBCK` budget planning and packing (`plan_database_budget`, `build_database`), `BNDS`/`BFSL` emitter, and real-decode certifier. | `std` (optional `rayon`) | Yes | `1.85` |
 | [`prepose-bench`](crates/prepose-bench) | Integration tests, counting-allocator zero-alloc gates, 5-backend WASI parity binary (`wasi_parity`), Khronos glTF compression baselines, and Criterion micro/crowd benchmarks. | `std` | Tests | `1.89` |
 | [`prepose-sandbox`](crates/prepose-sandbox) | WebAssembly (`wasm-bindgen`) interactive playground powering the live browser sandbox on GitHub Pages. | `std` | Yes | `1.89` |
 | [`gpu-verify/`](gpu-verify) | Standalone `wgpu 31` + `naga 31` compute verification suite validating WGSL `pclip_decode` + `pclip_fk_bfsl` within tolerance (`< 1e-5` local, `< 1e-4` matrix) against CPU reference output on native GPUs. | `std` | Yes | `1.95` (locked graph) |
 | [`shootout/`](shootout/README.md) | Isolated 4-way C++ shootout harness (`prepose` vs. ACL 2.2 vs. ozz-animation vs. Raw TRS across 36 real + 4 stress clips). | `std` | Yes | `1.89` |
-| [`fuzz/`](fuzz/README.md) | Standalone `cargo-fuzz` libFuzzer targets for untrusted `pclip` input fuzzing. | `std` | Yes | `nightly` |
+| [`fuzz/`](fuzz/README.md) | Three `cargo-fuzz` targets cover clip decoding (`parse_and_sample`), streaming (`parse_database_and_chunks`) and the cooker (`cook_arbitrary_clip`). | `std` | Yes | `nightly` |
 
 ---
 
@@ -82,16 +82,46 @@ The workspace configures `glam` `0.34` with `default-features = false, features 
 
 ---
 
+## Preparing assets for v0.2.0
+
+1. [Inspect the source](https://frankorz.com/prepose/guides/cooking-and-precision/) with `diagnose_clip(&skeleton, &clip)` before cooking. Each `AssetDiagnostic` in `AssetReport::diagnostics` locates an issue in the authored data. Check for hemisphere flips, negative scale axes, degenerate bones, static tails, non-unit quaternions and root velocity spikes.
+2. [Plan a streaming bank](https://frankorz.com/prepose/guides/streaming-database/) with `plan_database_budget(&entries, &DatabaseBudget { max_resident_bytes })`. The cap covers the `PDB0` directory and playable hot clips. Save the returned `DatabaseBudgetPlan` as `plan`, then call `build_database(&entries, &plan.config)` to pack and certify the bank. Budget separately for cached `PBCK` pages.
+
+---
+
 ## Measured Performance & Compression
 
-Measured on Apple Silicon (`release` profile, 65-joint humanoid rig, 120 frames @ 30 Hz, 100% safe Rust, 5-backend bit-exact deterministic):
+### v0.2 decode and integration
+
+Paired Criterion measurements on the same 65-joint humanoid (120 frames at 30 Hz) show the change in decode time. The single-joint test queries constant joint 37.
+
+| Benchmark | Before | v0.2 | Change |
+|---|---:|---:|---:|
+| `sample_pose_random_scrub` | 520.4 ns | **463.6 ns** | -10.9% |
+| `sample_pose_sequential` | 515.3 ns | **475.8 ns** | -7.7% |
+| `sample_joint_o1` | 11.92 ns | **10.88 ns** | -8.7% |
+
+The [combined `prepose` + `afterpose` run](https://frankorz.com/prepose/guides/afterpose-integration/) exercised **1,144 characters**. A 600-tick replay produced **0-bit deviation** across `aarch64 NEON`, `x86_64 AVX2`, `wasm32 Scalar4` and `wasm32 Wasm128`.
+
+### Streaming and GPU stress tests
+
+[`large_db`](crates/prepose-bench/benches/large_db.rs) cooked, packed and certified **100,000 frames** (250 clips, 24 joints) in **1.693 s** (**59,060 frames/s**) with the default configuration. Dense clips occupied **15.53 MB**. The streaming bank used **7.43 MB** resident plus **181 cold pages**. Random pose sampling took **306.9 ns** at 0% simulated misses, **308.5 ns** at 25% and **321.4 ns** at 50%, excluding I/O.
+
+[`gpu_stress`](gpu-verify/examples/gpu_stress.rs) measures median submit + wait time over nine runs. The combined columns include decode and BFSL FK in one submission. The last two columns time each stage separately.
+
+| GPU and API | 1k combined | 10k combined | 50k combined | 50k decode | 50k BFSL FK |
+|---|---:|---:|---:|---:|---:|
+| Apple M4 Pro (Metal) | 0.756 ms | 0.845 ms | **3.484 ms** | 1.587 ms | 2.085 ms |
+| NVIDIA GeForce RTX 4090 (Vulkan) | 0.166 ms | 0.261 ms | **0.843 ms** | 0.339 ms | 0.647 ms |
+
+At **50,000 instances** with 24 joints each, the workload covers **1.2 million joints** and **231.6 MB** of SSBO storage. CPU comparisons at 12 sampled poses per crowd size, including segment boundaries and the loop seam, found maximum absolute skinning matrix error `< 1.3e-6`.
+
+### Other Apple Silicon measurements (v0.1)
 
 | Operation (65 joints) | Criterion Estimate | Notes |
 |---|---:|---|
-| `sample_joint` (constant joint 37, `O(1)`) | **12.6 ns** | Animated single-joint (**28.7 ns**) beats C++ ACL 2.2 (`29.9 ns`) |
 | `local_to_model_lod` (17 active joints, `0..=16`) | **165.5 ns** | Precompiled ancestor closure |
 | `PoseBlender::blend_layers` (4 layers, NEON `Auto`) | **388.9 ns** | **8.5×** faster than `Scalar4` (0-bit deviation) |
-| `sample_pose` (random Motion Matching scrub) | **528.2 ns** | Safe 4/8-wide SIMD decode; sequential `541.8 ns` |
 | `sample_pose_writer` (direct AoS `[Transform]`) | **528.3 ns** | Zero intermediate `AoSoA<8>` copy |
 | `sample_with_velocity` (pose + analytic velocities) | **618.8 ns** | Exact `f64`-diff linear & spatial angular velocity |
 | `local_to_skinning_matrices` (full 65 joints) | **950.5 ns** | Full `Affine3A` FK + GPU `Mat4` palette |
@@ -260,9 +290,11 @@ node scripts/run_wasi_parity.mjs target/wasm32-wasip1/release/wasi_parity.wasm -
 RUSTFLAGS="-C target-feature=+simd128" cargo build --locked -p prepose-bench --no-default-features --bin wasi_parity --target wasm32-wasip1 --release
 node scripts/run_wasi_parity.mjs target/wasm32-wasip1/release/wasi_parity.wasm --expect-wide4 Wasm128
 
-# 4. Criterion microbenchmarks & cold-cache crowd scaling
+# 4. Criterion microbenchmarks, CPU crowds, streaming and GPU stress
 cargo bench -p prepose-bench --bench pipeline
 cargo bench -p prepose-bench --bench crowd
+cargo bench -p prepose-bench --bench large_db
+cargo run --release --manifest-path gpu-verify/Cargo.toml --example gpu_stress
 ```
 
 See [`SCOPE.md`](SCOPE.md) for explicit non-goals, [`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor & release checklists, and the [documentation site](https://frankorz.com/prepose/) for wire-format details and the live WebAssembly sandbox.

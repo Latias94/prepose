@@ -3,57 +3,80 @@ title: Tiered streaming database & additive base
 description: Split large animation banks into hot resident pclip anchors and cold PBCK bulk chunks, and certify additive clips over real base poses.
 ---
 
-Large Motion Matching banks and open-world character libraries rarely fit every animated frame in hot RAM at once. `prepose` ships a `#![no_std]`, zero-`unsafe`, zero-allocation **cold/hot tiered streaming database (`PDB0` / `PBCK`)** alongside **base-pose-aware additive compression**.
+## What stays resident
 
-## Cold/hot tiered streaming (`PDB0` + `PBCK`)
+A streaming bank keeps a `PDB0` directory and one playable `pclip` v0.1 per clip in memory. Each hot clip retains constants, ranges, sparse transform anchors (`resident_mask`), root motion and scalar curves. The last two retain their full resolution. The directory maps segments to independently loadable `PBCK` pages containing dense transforms. Each page has a CRC32C checksum and a priority of `BulkTier::Medium` or `BulkTier::Cold`.
 
-Every clip in a database keeps a compact, standalone **`pclip` v0.1** hot archive containing header, classification, constants, clip ranges and sparse anchor frames (`resident_mask`). Full-density interior segment payloads are packed into fixed-budget **`PBCK`** cold chunks (tagged `BulkTier::Medium` or `BulkTier::Cold`, 16-byte aligned, CRC32C-verified) indexed by a **`PDB0`** directory.
+## Plan a resident byte budget
 
-- **Zero I/O stalls:** Even when zero cold chunks are loaded, every hot `pclip` plays immediately at deterministic lower temporal resolution (`SampleTier::HotFallback`), or blends smoothly across segment seams when only one side is resident (`SampleTier::Mixed`).
-- **Bit-exact full fidelity when resident:** When the host engine streams in the required chunk(s) through `ChunkProvider` (such as `&[Option<BulkChunkView<'_>>]`), `DatabaseView::sample_pose`, `sample_pose_writer`, `sample_joint` and `sample_with_velocity` reuse the exact same 4/8-wide SIMD decode kernels (`SampleTier::FullResident`, **0 heap allocations** on the sampling hot path, **0-bit deviation across all 5 SIMD backends**).
-- **Measured hot RAM reduction:** On a 6-clip mixed rigid/scaled suite (`164,832 B` standalone), hot resident clips + `PDB0` directory drop to **`69,408 B` (57.89% hot RAM saved)** while maintaining `<= 1.0` certified error when resident, exposing measured hot-only maximum error (`hot_fallback_max_mm`) and per-clip `diagnostics`, and performing `0` allocations during sampling in both resident and evicted states.
+Use `plan_database_budget` when you know how many bytes the bank can keep resident. Pass a slice of `(&RawSkeleton, &RawClip, &CookConfig)` tuples and a `&DatabaseBudget`. This example allows 8 MiB for the directory and all padded hot clips. Reserve space separately for the host page cache and allocator overhead.
 
 ```rust
-use prepose::{
-    BulkChunkView, ClipBindingRef, ClipView, DatabaseView, LocalPose, SampleTime,
-};
-use prepose_cook::{DatabaseConfig, build_database};
+use prepose_cook::{DatabaseBudget, DatabaseBudgetPlan, build_database, plan_database_budget};
 
-// 1. Offline: build hot anchor clips + PDB0 directory + fixed-budget cold chunks
-let db_report = build_database(
-    &[(&skeleton, &clip, &cook_config)],
-    &DatabaseConfig {
-        max_chunk_bytes: 64 * 1024,
-        hot_anchor_stride: 8,
-        medium_tier_fraction: 0.25,
-    },
-)?;
+let entries = [(&skeleton, &clip, &cook_config)];
+let budget = DatabaseBudget { max_resident_bytes: 8 * 1024 * 1024 };
+let plan: DatabaseBudgetPlan = plan_database_budget(&entries, &budget)?;
+let db_report = build_database(&entries, &plan.config)?;
 
-// 2. Load/mount setup (allocate reusable pose & chunk table once; use stack slices in no_alloc)
+assert_eq!(plan.directory_bytes, db_report.database_header.len());
+assert_eq!(plan.resident_bytes, db_report.hot_total_bytes);
+assert_eq!(plan.cold_bytes, db_report.cold_total_bytes);
+assert_eq!(plan.chunk_count, db_report.chunks.len());
+```
+
+The planner performs one certified dense cook per entry and compares layouts without emitting files. It prefers the smallest positive `hot_anchor_stride` that fits, then falls back to segment endpoints only (`0`). Ties favor smaller power-of-two `max_chunk_bytes` values starting at 4 KiB. A segment must fit within one page. The default `medium_tier_fraction` is `0.25`.
+
+`resident_bytes` already includes `directory_bytes`. `cold_bytes` counts all padded `PBCK` files, including medium-priority pages. If even endpoint-only storage exceeds the cap, `CookError::OutputSizeExceeded { actual_bytes, max_bytes }` reports the minimum resident size and the requested limit. Errors from the dense cook also propagate.
+
+Pass the same entries in the same order to `build_database` for final packing and decode certification. Check `full_resident_max_ratio` against one and review `hot_fallback_max_mm` for visible error when pages are missing. On a six-clip rigid/scaled suite, the directory and hot clips occupied **69,408 B** versus **164,832 B** dense, a **57.89%** reduction.
+
+## Mount pages and sample
+
+For an identity binding, prepare the rest pose, output and page table once. A host can replace the table with its own `ChunkProvider`.
+
+```rust
+use prepose::{BulkChunkView, ClipBindingRef, ClipView, DatabaseView, LocalPose, SampleTime};
+
 let db = DatabaseView::parse(&db_report.database_header)?;
 let hot_clip = ClipView::parse(&db_report.hot_clips[0])?;
-let chunks: Vec<Option<BulkChunkView<'_>>> = db_report
-    .chunks
-    .iter()
-    .map(|c| Some(BulkChunkView::parse(&c.bytes).unwrap()))
-    .collect();
-let mut out = LocalPose::identity(skeleton.parents.len(), hot_clip.header().has_animated_scale() || !rest_pose.as_ref().all_scales_unit());
+let chunks = db_report.chunks.iter()
+    .map(|c| BulkChunkView::parse(&c.bytes).map(Some))
+    .collect::<Result<Vec<_>, _>>()?;
+let rest_pose = LocalPose::from_transforms(&skeleton.rest_pose);
+let joint_count = skeleton.parents.len();
+let mut out = LocalPose::identity(joint_count, true);
 
-// 3. Per-frame sampling hot path (0 heap allocations; returns FullResident, Mixed, or HotFallback)
 let tier = db.sample_pose(
     0,
     hot_clip,
     SampleTime::new(12, 32_768),
-    ClipBindingRef::Identity {
-        joint_count: skeleton.parents.len(),
-    },
+    ClipBindingRef::Identity { joint_count },
     Some(rest_pose.as_ref()),
     chunks.as_slice(),
     &mut out.as_mut(),
 )?;
 ```
 
-Pass `&()` as the `ChunkProvider` (or `None` in any evicted slot) to test or execute deterministic `HotFallback` / `Mixed` degradation.
+With all required pages mounted, the call returns `SampleTier::FullResident`. Pass `&()` for `SampleTier::HotFallback`, or set individual slots to `None` to simulate eviction. A sample spanning a seam with only one side mounted returns `SampleTier::Mixed`.
+
+The parity test uses `DatabaseView::with_simd_mode` to compare pose and velocity bits under `Wide4` and `Auto` against `Scalar4` in both full and fallback modes. Allocation tests cover directory and page parsing, `sample_pose`, `sample_pose_writer`, `sample_joint`, `sample_with_velocity`, and eviction and remounting at a seam.
+
+## 100,000-frame streaming benchmark
+
+[`large_db`](https://github.com/Latias94/prepose/blob/main/crates/prepose-bench/benches/large_db.rs) builds 250 clips of 400 frames each, with 24 joints per character. It times `build_database` with `DatabaseConfig::default()` (stride 8, 64 KiB pages). Cooking, packing and certifying both tiers took **1.693 s** (**59,060 frames/s**). Budget planning is separate. The dense clips occupied **15.53 MB**. The streaming bank kept **7.43 MB** resident and stored dense transforms in **181 cold pages**.
+
+| Requests missing both endpoints | Random `DatabaseView::sample_pose` |
+| ---: | ---: |
+| 0% | **306.9 ns** |
+| 25% | **308.5 ns** |
+| 50% | **321.4 ns** |
+
+The benchmark replays 4,096 shuffled requests. Each miss hides all pages for that request, including both endpoints at a seam. These times measure in-memory sampling and fallback, excluding storage I/O.
+
+```sh
+cargo bench -p prepose-bench --bench large_db
+```
 
 ## Base-pose-aware additive compression
 
