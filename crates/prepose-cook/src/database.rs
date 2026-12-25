@@ -85,7 +85,7 @@ use prepose::{
 };
 
 /// Placement policy for hot anchors and independently loadable pages.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DatabaseConfig {
     /// Padded PBCK byte limit, at least 4096. Segments cannot span chunks.
     pub max_chunk_bytes: usize,
@@ -103,6 +103,160 @@ impl Default for DatabaseConfig {
         }
     }
 }
+/// Resident memory available to a streaming bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatabaseBudget {
+    /// Hard cap for the PDB0 directory plus all playable hot clips, in bytes.
+    pub max_resident_bytes: usize,
+}
+
+/// Predicted on-disk sizes for a specific bank and placement policy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DatabaseBudgetPlan {
+    /// Pass this policy to [`build_database`] with the same inputs.
+    pub config: DatabaseConfig,
+    /// PDB0 header, clip table, chunk table and segment table only.
+    pub directory_bytes: usize,
+    /// Directory plus padded hot clips, including unstripped root and scalar data.
+    pub resident_bytes: usize,
+    /// All padded PBCK files, including medium-priority chunks.
+    pub cold_bytes: usize,
+    /// Number of independently loadable PBCK files.
+    pub chunk_count: usize,
+}
+
+// Strides above 30 cannot add interior anchors to a 32-frame segment.
+const STRIDES: usize = 31;
+
+/// Plan streaming storage without emitting a database or recooking per candidate.
+///
+/// Performs one certified dense cook per input. The planner counts retained words
+/// and final alignment for each possible anchor stride. It prefers the smallest
+/// positive stride (densest anchors), then endpoint-only storage (stride zero).
+/// Ties favor smaller power-of-two pages starting at 4 KiB, up to the runtime
+/// limit. Medium priority uses [`DatabaseConfig::default`]. Estimates cover wire
+/// bytes only, excluding allocator overhead and any host-managed page cache.
+///
+/// Returns [`CookError::OutputSizeExceeded`] with the minimum resident size if
+/// even the endpoints exceed the cap. Dense cook errors propagate. The final
+/// [`build_database`] still performs hot and streaming decode certification.
+pub fn plan_database_budget(
+    entries: &[(&RawSkeleton, &RawClip, &CookConfig)],
+    budget: &DatabaseBudget,
+) -> Result<DatabaseBudgetPlan> {
+    let limits = DatabaseLimits::default();
+    if entries.len() > limits.max_clips as usize {
+        return Err(Overflow);
+    }
+    let mut hot = [0usize; STRIDES];
+    let mut sizes = Vec::new();
+    // Keep at most one dense clip alive. Segment optimization may use Rayon.
+    for &(sk, raw, cfg) in entries {
+        let mut cfg = cfg.clone();
+        let full = dense_cook(sk, raw, &mut cfg)?;
+        let view = ClipView::parse(&full.bytes).map_err(|_| Verification)?;
+        let count = view.header().segment_count;
+        if count as usize > limits.max_segments as usize - sizes.len() {
+            return Err(Overflow);
+        }
+        let mut removed = [0usize; STRIDES];
+        for i in 0..count {
+            let segment = Segment::new(view, i)?;
+            sizes.push(segment.data.len());
+            let d = segment.desc;
+            for (stride, words) in (1..=STRIDES).zip(&mut removed) {
+                let bits = d.bits_per_frame * mask(d.frame_count, stride as u8).count_ones();
+                *words += (d.animated_logical_bits.div_ceil(32) - bits.div_ceil(32)) as usize;
+            }
+        }
+        // hot_clip truncates trailing alignment before repadding the last section.
+        let end = [
+            SectionId::TransformSegmentPayload,
+            SectionId::RootMotion,
+            SectionId::ScalarCurves,
+            SectionId::Metadata,
+        ]
+        .map(|id| view.section(id))
+        .into_iter()
+        .map(|s| s.offset_words + s.len_words)
+        .max()
+        .unwrap() as usize;
+        for (total, words) in hot.iter_mut().zip(removed) {
+            let len = if words == 0 {
+                full.bytes.len()
+            } else {
+                (end - words).next_multiple_of(4) * 4
+            };
+            *total = total.checked_add(len).ok_or(Overflow)?;
+        }
+    }
+    let mut best = None;
+    let mut best_stride = STRIDES + 1;
+    let mut minimum = usize::MAX;
+    let mut limit = 4096;
+    while limit <= limits.max_bytes {
+        let mut remaining = sizes.as_slice();
+        let mut cold_bytes = 0usize;
+        let mut chunk_count = 0;
+        while !remaining.is_empty() {
+            let (count, size) = page_layout(remaining.iter().copied(), limit)?;
+            if count == 0 {
+                break;
+            }
+            cold_bytes = cold_bytes
+                .checked_add(size.next_multiple_of(16))
+                .ok_or(Overflow)?;
+            chunk_count += 1;
+            remaining = &remaining[count..];
+        }
+        let directory_bytes = 64 + 16 * (entries.len() + chunk_count) + 48 * sizes.len();
+        if remaining.is_empty()
+            && chunk_count <= limits.max_chunks as usize
+            && directory_bytes <= limits.max_bytes
+        {
+            minimum = minimum.min(
+                hot[STRIDES - 1]
+                    .checked_add(directory_bytes)
+                    .ok_or(Overflow)?,
+            );
+            for (stride, &bytes) in (1..best_stride).zip(&hot) {
+                let resident_bytes = bytes.checked_add(directory_bytes).ok_or(Overflow)?;
+                if resident_bytes > budget.max_resident_bytes {
+                    continue;
+                }
+                let plan = DatabaseBudgetPlan {
+                    config: DatabaseConfig {
+                        hot_anchor_stride: if stride == STRIDES { 0 } else { stride as u8 },
+                        max_chunk_bytes: limit,
+                        ..Default::default()
+                    },
+                    directory_bytes,
+                    resident_bytes,
+                    cold_bytes,
+                    chunk_count,
+                };
+                if stride == 1 {
+                    return Ok(plan);
+                }
+                best_stride = stride;
+                best = Some(plan);
+                break;
+            }
+            if chunk_count <= 1 {
+                break;
+            }
+        }
+        limit *= 2;
+    }
+    if minimum == usize::MAX {
+        return Err(Overflow);
+    }
+    best.ok_or(CookError::OutputSizeExceeded {
+        actual_bytes: minimum as u64,
+        max_bytes: budget.max_resident_bytes as u64,
+    })
+}
+
 /// One complete, independently verifiable PBCK file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkChunkBlob {
@@ -282,15 +436,19 @@ struct Cooked {
     ratio: f64,
     mm: f64,
 }
-fn prepare((sk, raw, cfg): &(&RawSkeleton, &RawClip, &CookConfig), stride: u8) -> Result<Cooked> {
-    let mut cfg = (*cfg).clone();
+fn dense_cook(sk: &RawSkeleton, raw: &RawClip, cfg: &mut CookConfig) -> Result<CookReport> {
     cfg.enable_frame_stripping = false;
-    let full = cook(sk, raw, &cfg)?;
+    let full = cook(sk, raw, cfg)?;
     if full.precision_outcome != PrecisionOutcome::Certified
         || !(0.0..=1.0).contains(&full.max_normalized_error_ratio)
     {
         return Err(Verification);
     }
+    Ok(full)
+}
+fn prepare((sk, raw, cfg): &(&RawSkeleton, &RawClip, &CookConfig), stride: u8) -> Result<Cooked> {
+    let mut cfg = (*cfg).clone();
+    let full = dense_cook(sk, raw, &mut cfg)?;
     // A failed closing-key certification can cause cook to retry without trimming.
     cfg.deduplicate_loop_end_frame = full.diagnostics.contains(&CookDiagnostic::LoopEndRemoved);
     let src = preprocess::prepare(sk, raw, &cfg)?;
@@ -388,6 +546,26 @@ impl<'a> Segment<'a> {
     }
 }
 
+// Return the number of whole segments and unpadded bytes. A zero count
+// reports the required padded size of an oversized first segment.
+fn page_layout(sizes: impl Iterator<Item = usize>, limit: usize) -> Result<(usize, usize)> {
+    let mut size = 40usize;
+    let mut count = 0;
+    for len in sizes {
+        let next = size.checked_add(16 + len).ok_or(Overflow)?;
+        let aligned = next.checked_next_multiple_of(16).ok_or(Overflow)?;
+        if aligned > limit {
+            if count == 0 {
+                return Ok((0, aligned));
+            }
+            break;
+        }
+        size = next;
+        count += 1;
+    }
+    Ok((count, size))
+}
+
 fn pages(
     segments: &[Segment<'_>],
     cfg: &DatabaseConfig,
@@ -397,23 +575,14 @@ fn pages(
     let limit = cfg.max_chunk_bytes.min(DatabaseLimits::default().max_bytes);
     let mut first = 0;
     while first < segments.len() {
-        let mut size = 40usize;
-        let mut end = first;
-        for s in &segments[first..] {
-            let next = size.checked_add(16 + s.data.len()).ok_or(Overflow)?;
-            let aligned = next.checked_next_multiple_of(16).ok_or(Overflow)?;
-            if aligned > limit {
-                if end == first {
-                    return Err(CookError::OutputSizeExceeded {
-                        actual_bytes: aligned as u64,
-                        max_bytes: limit as u64,
-                    });
-                }
-                break;
-            }
-            size = next;
-            end += 1;
+        let (count, size) = page_layout(segments[first..].iter().map(|s| s.data.len()), limit)?;
+        if count == 0 {
+            return Err(CookError::OutputSizeExceeded {
+                actual_bytes: size as u64,
+                max_bytes: limit as u64,
+            });
         }
+        let end = first + count;
         let chunk_id = narrow(chunks.len())?;
         let mut bytes = Vec::with_capacity(size.next_multiple_of(16));
         bytes.resize(40 + 16 * (end - first), 0);
@@ -701,6 +870,56 @@ mod tests {
     }
 
     #[test]
+    fn budget_matches_padded_bank_and_rejects_impossible_caps() {
+        let mut inputs = [
+            fixture(10, 75, true, false),
+            fixture(2, 9, false, true),
+            fixture(1, 0, false, false),
+        ];
+        inputs[0].2.segment_shift = Some(5);
+        inputs[1].2.emit_bnds = false;
+        let entries: Vec<_> = inputs.iter().map(|(s, c, k)| (s, c, k)).collect();
+        let plan = |max_resident_bytes| {
+            plan_database_budget(&entries, &DatabaseBudget { max_resident_bytes })
+        };
+        let dense = plan(usize::MAX).unwrap();
+        assert_eq!(dense.config.hot_anchor_stride, 1);
+        let CookError::OutputSizeExceeded {
+            actual_bytes,
+            max_bytes: 0,
+        } = plan(0).unwrap_err()
+        else {
+            panic!("expected minimum footprint")
+        };
+        let minimum = actual_bytes as usize;
+        assert!(minimum < dense.resident_bytes);
+        for cap in [
+            minimum,
+            (minimum + dense.resident_bytes) / 2,
+            dense.resident_bytes,
+        ] {
+            let p = plan(cap).unwrap();
+            let report = build_database(&entries, &p.config).unwrap();
+            assert!(p.resident_bytes <= cap);
+            assert_eq!(p.resident_bytes, report.hot_total_bytes);
+            assert_eq!(p.directory_bytes, report.database_header.len());
+            assert_eq!(p.cold_bytes, report.cold_total_bytes);
+            assert_eq!(p.chunk_count, report.chunks.len());
+        }
+        assert_eq!(
+            plan_database_budget(
+                &[],
+                &DatabaseBudget {
+                    max_resident_bytes: 64
+                }
+            )
+            .unwrap()
+            .resident_bytes,
+            64
+        );
+    }
+
+    #[test]
     fn streaming_bank_and_simd_parity() {
         let inputs: Vec<_> = (0..6)
             .map(|i| {
@@ -859,14 +1078,30 @@ mod tests {
                 .build()
                 .unwrap()
                 .install(|| {
-                    bank(
-                        &inputs,
-                        DatabaseConfig {
-                            max_chunk_bytes: 8192,
-                            ..Default::default()
+                    let entries: Vec<_> = inputs.iter().map(|(s, c, k)| (s, c, k)).collect();
+                    let plan = plan_database_budget(
+                        &entries,
+                        &DatabaseBudget {
+                            max_resident_bytes: usize::MAX,
                         },
                     )
-                    .unwrap()
+                    .unwrap();
+                    let reports: Vec<_> = entries
+                        .iter()
+                        .map(|(sk, raw, _)| diagnose_clip(sk, raw))
+                        .collect();
+                    (
+                        plan,
+                        reports,
+                        bank(
+                            &inputs,
+                            DatabaseConfig {
+                                max_chunk_bytes: 8192,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap(),
+                    )
                 })
         };
         assert_eq!(run(1), run(4));
@@ -1284,6 +1519,16 @@ mod tests {
             cycle_override: None,
         });
         let report = build_database(&[(&sk, &raw, &cfg)], &Default::default()).unwrap();
+        let plan = plan_database_budget(
+            &[(&sk, &raw, &cfg)],
+            &DatabaseBudget {
+                max_resident_bytes: report.hot_total_bytes,
+            },
+        )
+        .unwrap();
+        let planned = build_database(&[(&sk, &raw, &cfg)], &plan.config).unwrap();
+        assert_eq!(plan.resident_bytes, planned.hot_total_bytes);
+        assert_eq!(plan.cold_bytes, planned.cold_total_bytes);
         let hot = ClipView::parse(&report.hot_clips[0]).unwrap();
         let dense = cook(&sk, &raw, &cfg).unwrap();
         let full = ClipView::parse(&dense.bytes).unwrap();
@@ -1320,9 +1565,23 @@ mod tests {
             )
             .is_err()
         );
+        let large = [fixture(65, 32, true, false)];
+        let (sk, raw, cfg) = &large[0];
+        let plan = plan_database_budget(
+            &[(sk, raw, cfg)],
+            &DatabaseBudget {
+                max_resident_bytes: usize::MAX,
+            },
+        )
+        .unwrap();
+        assert!(plan.config.max_chunk_bytes > 4096);
+        assert_eq!(
+            bank(&large, plan.config).unwrap().cold_total_bytes,
+            plan.cold_bytes
+        );
         assert!(matches!(
             bank(
-                &[fixture(65, 32, true, false)],
+                &large,
                 DatabaseConfig {
                     max_chunk_bytes: 4096,
                     ..Default::default()

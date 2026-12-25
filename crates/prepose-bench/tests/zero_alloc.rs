@@ -156,7 +156,10 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
             &scaled_fixture.clip,
             &scaled_fixture.config,
         )],
-        &Default::default(),
+        &prepose_cook::DatabaseConfig {
+            max_chunk_bytes: 8192,
+            ..Default::default()
+        },
     )
     .unwrap();
     let hot = ClipView::parse(&bank.hot_clips[0]).unwrap();
@@ -226,6 +229,35 @@ fn all_runtime_hot_paths_perform_zero_heap_allocations() {
             );
         });
     }
+
+    // Evict only the second page at a seam, then refill it on the next query.
+    let boundary = (1..hot.header().segment_count)
+        .find(|&i| db.segment_chunk_id(0, i) == Some(1))
+        .unwrap();
+    let seam = SampleTime::new((boundary << hot.header().segment_shift) - 1, 32768);
+    let mut snapshot = pages.clone();
+    assert_zero_alloc("PBCK eviction and remount at a segment boundary", || {
+        for (a, b, tier) in [
+            (true, false, prepose::SampleTier::Mixed),
+            (false, false, prepose::SampleTier::HotFallback),
+            (true, true, prepose::SampleTier::FullResident),
+        ] {
+            snapshot[0] = if a { pages[0] } else { None };
+            snapshot[1] = if b { pages[1] } else { None };
+            let actual = db
+                .sample_pose(
+                    0,
+                    hot,
+                    seam,
+                    ClipBindingRef::Identity { joint_count: 65 },
+                    Some(rest_pose.as_ref()),
+                    snapshot.as_slice(),
+                    &mut pose_out.as_mut(),
+                )
+                .unwrap();
+            assert_eq!(actual, tier);
+        }
+    });
 
     assert_zero_alloc("ClipView::parse", || ClipView::parse(&bytes).unwrap());
 

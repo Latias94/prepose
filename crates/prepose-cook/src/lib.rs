@@ -133,6 +133,13 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 //!
+//! # Asset inspection and streaming budgets
+//!
+//! Run [`diagnose_clip`] on the original tracks before cooking to locate authoring
+//! issues. For a streaming bank, [`plan_database_budget`] estimates the padded
+//! resident and cold sizes for the requested [`DatabaseBudget`]. Pass the returned
+//! [`DatabaseBudgetPlan::config`] to [`build_database`] to certify and emit the bank.
+//!
 //! # Cold/Hot streaming databases (`PDB0` / `PBCK`)
 //!
 //! Use [`build_database`] to pack multiple clips into a compact hot directory plus
@@ -148,6 +155,7 @@
 
 mod additive;
 pub mod database;
+mod diagnostics;
 mod error_metric;
 mod input;
 mod metadata;
@@ -158,7 +166,14 @@ mod quantize;
 mod verify;
 
 pub use additive::compute_additive_clip;
-pub use database::{BulkChunkBlob, DatabaseConfig, DatabaseReport, build_database};
+pub use database::{
+    BulkChunkBlob, DatabaseBudget, DatabaseBudgetPlan, DatabaseConfig, DatabaseReport,
+    build_database, plan_database_budget,
+};
+pub use diagnostics::{
+    AssetDiagnostic, AssetDiagnosticKind, AssetReport, diagnose_clip,
+    diagnose_clip_with_velocity_threshold,
+};
 pub use glam::{Quat, Vec3};
 pub use input::*;
 pub use prepose;

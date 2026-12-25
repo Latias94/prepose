@@ -37,6 +37,10 @@ harness = false
 name = "crowd"
 harness = false
 
+[[bench]]
+name = "large_db"
+harness = false
+
 [lints.rust]
 # Only prepose-bench relaxes unsafe_code from forbid -> warn so `tests/zero_alloc.rs` can install
 # a `#[global_allocator]` counting wrapper. Production crates (`prepose`, `prepose-cook`) forbid unsafe.

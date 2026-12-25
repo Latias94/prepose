@@ -628,6 +628,55 @@ fn grid(clip: &RawClip, rate: Rate) -> Result<usize> {
     }
     Ok(n)
 }
+// Scan back only as far as the shortest static suffix. Reuse the cooker's
+// grid and interpolation rules, including spline tangents and held last keys.
+pub(super) fn static_tail(clip: &RawClip) -> Result<(usize, usize)> {
+    let rate = (clip.sample_rate_num, clip.sample_rate_den);
+    if rate.0 == 0 || rate.1 == 0 {
+        return Err(Invalid("invalid sample rate"));
+    }
+    let n = grid(clip, rate)?;
+    if n < 2 {
+        return Ok((n, 0));
+    }
+    fn shorten<K: Key>(
+        track: &RawKeyframeTrack<K>,
+        n: usize,
+        rate: Rate,
+        tail: &mut usize,
+    ) -> Result<()> {
+        if *tail == 0 {
+            return Ok(());
+        }
+        let last = sample(track, n - 1, rate)?;
+        for i in 1..=*tail {
+            let value = sample(track, n - 1 - i, rate)?;
+            if value != last && !(K::ROT && value == last.map(|x| -x)) {
+                *tail = i - 1;
+                break;
+            }
+        }
+        Ok(())
+    }
+    let mut tail = n - 1;
+    for joint in &clip.joints {
+        for track in [&joint.translation, &joint.scale].into_iter().flatten() {
+            shorten(track, n, rate, &mut tail)?;
+        }
+        if let Some(track) = &joint.rotation {
+            shorten(track, n, rate, &mut tail)?;
+        }
+    }
+    if let Some(root) = &clip.root_motion {
+        shorten(&root.translations, n, rate, &mut tail)?;
+        shorten(&root.rotations, n, rate, &mut tail)?;
+    }
+    for track in &clip.scalars {
+        shorten(&track.values, n, rate, &mut tail)?;
+    }
+    Ok((n, tail))
+}
+
 fn scalar(t: &RawScalarTrack, n: usize, rate: Rate) -> Result<Scalar> {
     let tolerance = t.error_tolerance.unwrap_or(1e-4);
     if !tolerance.is_finite() || tolerance < 0. {
