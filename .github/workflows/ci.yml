@@ -63,7 +63,7 @@ jobs:
                 Cargo.toml|Cargo.lock|.github/actions/install-rust/*|.github/workflows/ci.yml|\
                 crates/prepose/*|crates/prepose-cook/*|crates/prepose-sandbox/*)
                   website=true; rust=true; wasm=true ;;
-                *.md|LICENSE-*|.github/dependabot.yml|.github/FUNDING.yml) ;;
+                *.md|LICENSE-*|.github/dependabot.yml) ;;
                 crates/prepose-bench/*|scripts/run_wasi_parity.mjs) rust=true; wasm=true ;;
                 fuzz/*|shootout/*|scripts/fetch_corpora.py|scripts/generate_fuzz_seeds.py) rust=true ;;
                 *) rust=true; wasm=true ;;

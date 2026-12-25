@@ -11,7 +11,7 @@ documentation = "https://docs.rs/prepose-cook"
 description = "Offline skeletal animation compressor and normalized V2 bit-rate optimizer targeting the pclip v0.1 binary format."
 keywords = ["animation", "compression", "skeletal", "acl", "gamedev"]
 categories = ["game-development", "compression", "mathematics"]
-readme = "README.md"
+readme = "../../README.md"
 
 [package.metadata.docs.rs]
 all-features = true

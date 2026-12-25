@@ -8,10 +8,10 @@
 [![Crates.io](https://img.shields.io/crates/v/prepose.svg)](https://crates.io/crates/prepose)
 [![docs.rs](https://docs.rs/prepose/badge.svg)](https://docs.rs/prepose)
 [![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-frankorz.com-0891b2.svg)](https://frankorz.com/prepose/)
-[![MSRV: 1.85](https://img.shields.io/badge/MSRV-1.85-orange.svg)](#workspace-crates--msrv)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![MSRV: 1.85](https://img.shields.io/badge/MSRV-1.85-orange.svg)](https://frankorz.com/prepose/reference/crates-and-msrv/)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/Latias94/prepose/blob/main/README.md#license)
 
-[Live WASM Sandbox](https://frankorz.com/prepose/sandbox/) · [Quick Start](#quick-start) · [Examples](#runnable-examples) · [36-Clip C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) · [Documentation](https://frankorz.com/prepose/)
+[Live WASM Sandbox](https://frankorz.com/prepose/sandbox/) · [Quick Start](https://github.com/Latias94/prepose#quick-start) · [Examples](https://github.com/Latias94/prepose#runnable-examples) · [36-Clip C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) · [Documentation](https://frankorz.com/prepose/)
 
 Built as the upstream companion to [`afterpose`](https://github.com/Latias94/afterpose) ([crates.io](https://crates.io/crates/afterpose) · [docs](https://frankorz.com/afterpose/) — IK, inertialization, warping, foot-planting, hit reaction & ragdoll recovery, spring bone, motion matching, and humanoid retargeting), sharing an ABI-identical 48-byte `Transform` and zero-staging-buffer `PoseWriter` handoff.
 
@@ -51,13 +51,13 @@ The minimum supported Rust version (MSRV) is **1.85** (`edition = "2024"`) for `
 
 | Crate / Tool | Description | `no_std` | `forbid(unsafe)` | MSRV |
 |---|---|:---:|:---:|:---:|
-| [`prepose`](crates/prepose) | Runtime validator (`ClipView`), `PDB0`/`PBCK` streaming database (`DatabaseView`), stateless `O(1)` decompressor, 5-backend `AoSoA<8>` `PoseBlender`, SE(3) root motion, scalar curves, LOD FK/DQS, and embedded WGSL shaders (`prepose::shaders`). | Yes (`no_alloc` hot path) | Yes | `1.85` |
-| [`prepose-cook`](crates/prepose-cook) | Asset inspection (`diagnose_clip`), layered V2 bit-rate optimization, additive cooking (`compute_additive_clip`), `PDB0`/`PBCK` budget planning and packing (`plan_database_budget`, `build_database`), `BNDS`/`BFSL` emitter, and real-decode certifier. | `std` (optional `rayon`) | Yes | `1.85` |
-| [`prepose-bench`](crates/prepose-bench) | Integration tests, counting-allocator zero-alloc gates, 5-backend WASI parity binary (`wasi_parity`), Khronos glTF compression baselines, and Criterion micro/crowd benchmarks. | `std` | Tests | `1.89` |
-| [`prepose-sandbox`](crates/prepose-sandbox) | WebAssembly (`wasm-bindgen`) interactive playground powering the live browser sandbox on GitHub Pages. | `std` | Yes | `1.89` |
-| [`gpu-verify/`](gpu-verify) | Standalone `wgpu 31` + `naga 31` compute verification suite validating WGSL `pclip_decode` + `pclip_fk_bfsl` within tolerance (`< 1e-5` local, `< 1e-4` matrix) against CPU reference output on native GPUs. | `std` | Yes | `1.95` (locked graph) |
-| [`shootout/`](shootout/README.md) | Isolated 4-way C++ shootout harness (`prepose` vs. ACL 2.2 vs. ozz-animation vs. Raw TRS across 36 real + 4 stress clips). | `std` | Yes | `1.89` |
-| [`fuzz/`](fuzz/README.md) | Three `cargo-fuzz` targets cover clip decoding (`parse_and_sample`), streaming (`parse_database_and_chunks`) and the cooker (`cook_arbitrary_clip`). | `std` | Yes | `nightly` |
+| [`prepose`](https://github.com/Latias94/prepose/tree/main/crates/prepose) | Runtime validator (`ClipView`), `PDB0`/`PBCK` streaming database (`DatabaseView`), stateless `O(1)` decompressor, 5-backend `AoSoA<8>` `PoseBlender`, SE(3) root motion, scalar curves, LOD FK/DQS, and embedded WGSL shaders (`prepose::shaders`). | Yes (`no_alloc` hot path) | Yes | `1.85` |
+| [`prepose-cook`](https://github.com/Latias94/prepose/tree/main/crates/prepose-cook) | Asset inspection (`diagnose_clip`), layered V2 bit-rate optimization, additive cooking (`compute_additive_clip`), `PDB0`/`PBCK` budget planning and packing (`plan_database_budget`, `build_database`), `BNDS`/`BFSL` emitter, and real-decode certifier. | `std` (optional `rayon`) | Yes | `1.85` |
+| [`prepose-bench`](https://github.com/Latias94/prepose/tree/main/crates/prepose-bench) | Integration tests, counting-allocator zero-alloc gates, 5-backend WASI parity binary (`wasi_parity`), Khronos glTF compression baselines, and Criterion micro/crowd benchmarks. | `std` | Tests | `1.89` |
+| [`prepose-sandbox`](https://github.com/Latias94/prepose/tree/main/crates/prepose-sandbox) | WebAssembly (`wasm-bindgen`) interactive playground powering the live browser sandbox on GitHub Pages. | `std` | Yes | `1.89` |
+| [`gpu-verify/`](https://github.com/Latias94/prepose/tree/main/gpu-verify) | Standalone `wgpu 31` + `naga 31` compute verification suite validating WGSL `pclip_decode` + `pclip_fk_bfsl` within tolerance (`< 1e-5` local, `< 1e-4` matrix) against CPU reference output on native GPUs. | `std` | Yes | `1.95` (locked graph) |
+| [`shootout/`](https://github.com/Latias94/prepose/blob/main/shootout/README.md) | Isolated 4-way C++ shootout harness (`prepose` vs. ACL 2.2 vs. ozz-animation vs. Raw TRS across 36 real + 4 stress clips). | `std` | Yes | `1.89` |
+| [`fuzz/`](https://github.com/Latias94/prepose/blob/main/fuzz/README.md) | Three `cargo-fuzz` targets cover clip decoding (`parse_and_sample`), streaming (`parse_database_and_chunks`) and the cooker (`cook_arbitrary_clip`). | `std` | Yes | `nightly` |
 
 ---
 
@@ -105,9 +105,9 @@ The [combined `prepose` + `afterpose` run](https://frankorz.com/prepose/guides/a
 
 ### Streaming and GPU stress tests
 
-[`large_db`](crates/prepose-bench/benches/large_db.rs) cooked, packed and certified **100,000 frames** (250 clips, 24 joints) in **1.693 s** (**59,060 frames/s**) with the default configuration. Dense clips occupied **15.53 MB**. The streaming bank used **7.43 MB** resident plus **181 cold pages**. Random pose sampling took **306.9 ns** at 0% simulated misses, **308.5 ns** at 25% and **321.4 ns** at 50%, excluding I/O.
+[`large_db`](https://github.com/Latias94/prepose/blob/main/crates/prepose-bench/benches/large_db.rs) cooked, packed and certified **100,000 frames** (250 clips, 24 joints) in **1.693 s** (**59,060 frames/s**) with the default configuration. Dense clips occupied **15.53 MB**. The streaming bank used **7.43 MB** resident plus **181 cold pages**. Random pose sampling took **306.9 ns** at 0% simulated misses, **308.5 ns** at 25% and **321.4 ns** at 50%, excluding I/O.
 
-[`gpu_stress`](gpu-verify/examples/gpu_stress.rs) measures median submit + wait time over nine runs. The combined columns include decode and BFSL FK in one submission. The last two columns time each stage separately.
+[`gpu_stress`](https://github.com/Latias94/prepose/blob/main/gpu-verify/examples/gpu_stress.rs) measures median submit + wait time over nine runs. The combined columns include decode and BFSL FK in one submission. The last two columns time each stage separately.
 
 | GPU and API | 1k combined | 10k combined | 50k combined | 50k decode | 50k BFSL FK |
 |---|---:|---:|---:|---:|---:|
@@ -148,7 +148,7 @@ Paired comparison against **ACL 2.2.99** & **ozz-animation 0.17.0** across **36 
 | **ACL 2.2** (C++ `-O3`, NEON) | **523,829** | **12.31×** | **157.5 ns** | **204.7 ns** | 0.2391 mm | 33/36 (91.7%) |
 | **ozz-animation** (C++ Release, scalar on ARM64) | 1,130,781 | 5.70× | 813.9 ns | 7,566.5 ns | 3.5161 mm | 0/36 (0%) |
 
-On the 65-joint humanoid stress clip (`humanoid_65j_120f`), safe Rust `prepose` decodes sequentially in **474.0 ns** (`1.27×` of C++ unsafe-NEON ACL `371.9 ns`, `2.0×` faster than ozz `942.3 ns`) and beats ACL 2.2 on animated single-joint queries (**`28.7–28.9 ns`** vs. **`29.9 ns`**). See the full [C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) and [`shootout/`](shootout/README.md) for per-clip breakdowns and reproduction scripts.
+On the 65-joint humanoid stress clip (`humanoid_65j_120f`), safe Rust `prepose` decodes sequentially in **474.0 ns** (`1.27×` of C++ unsafe-NEON ACL `371.9 ns`, `2.0×` faster than ozz `942.3 ns`) and beats ACL 2.2 on animated single-joint queries (**`28.7–28.9 ns`** vs. **`29.9 ns`**). See the full [C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) and [`shootout/`](https://github.com/Latias94/prepose/blob/main/shootout/README.md) for per-clip breakdowns and reproduction scripts.
 
 ---
 
@@ -251,7 +251,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
 ## Runnable Examples
 
-Four self-contained examples live in [`crates/prepose-cook/examples/`](crates/prepose-cook/examples):
+Four self-contained examples live in [`crates/prepose-cook/examples/`](https://github.com/Latias94/prepose/tree/main/crates/prepose-cook/examples):
 
 ```sh
 # 1. Layered-precision cooking, certification, O(1) single-joint query & GPU skinning
@@ -297,7 +297,7 @@ cargo bench -p prepose-bench --bench large_db
 cargo run --release --manifest-path gpu-verify/Cargo.toml --example gpu_stress
 ```
 
-See [`SCOPE.md`](SCOPE.md) for explicit non-goals, [`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor & release checklists, and the [documentation site](https://frankorz.com/prepose/) for wire-format details and the live WebAssembly sandbox.
+See [`SCOPE.md`](https://github.com/Latias94/prepose/blob/main/SCOPE.md) for explicit non-goals, [`CONTRIBUTING.md`](https://github.com/Latias94/prepose/blob/main/CONTRIBUTING.md) for contributor & release checklists, and the [documentation site](https://frankorz.com/prepose/) for wire-format details and the live WebAssembly sandbox.
 
 ---
 
@@ -315,7 +315,7 @@ See [`SCOPE.md`](SCOPE.md) for explicit non-goals, [`CONTRIBUTING.md`](CONTRIBUT
 
 Dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/Latias94/prepose/blob/main/LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](https://github.com/Latias94/prepose/blob/main/LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
 
 at your option.

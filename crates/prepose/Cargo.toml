@@ -11,7 +11,7 @@ documentation = "https://docs.rs/prepose"
 description = "Pure-Rust, no_std, deterministic skeletal animation decompression, wide-SIMD AoSoA<8> blending, root motion, and fast-path FK."
 keywords.workspace = true
 categories.workspace = true
-readme = "README.md"
+readme = "../../README.md"
 
 [package.metadata.docs.rs]
 all-features = true
