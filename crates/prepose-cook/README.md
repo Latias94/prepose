@@ -20,7 +20,7 @@ Deterministic offline skeletal animation compressor, normalized V2 bit-rate opti
 
 ## v0.2.0 verification
 
-The runtime uses `verim` 0.2 for deterministic SIMD. Three [fuzz targets](https://github.com/Latias94/prepose/tree/main/fuzz/fuzz_targets) cover clip sampling (`parse_and_sample`), streaming (`parse_database_and_chunks`) and cooking (`cook_arbitrary_clip`).
+The runtime uses [`verim`](https://crates.io/crates/verim) 0.2 for deterministic SIMD. Three [fuzz targets](https://github.com/Latias94/prepose/tree/main/fuzz/fuzz_targets) cover clip sampling (`parse_and_sample`), streaming (`parse_database_and_chunks`) and cooking (`cook_arbitrary_clip`).
 
 | [Benchmark](https://frankorz.com/prepose/benchmarks/benchmarks/) | Measured result |
 | --- | --- |

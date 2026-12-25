@@ -13,7 +13,7 @@
 
 [Live WASM Sandbox](https://frankorz.com/prepose/sandbox/) · [Quick Start](#quick-start) · [Examples](#runnable-examples) · [36-Clip C++ Shootout](https://frankorz.com/prepose/benchmarks/cpp-shootout/) · [Documentation](https://frankorz.com/prepose/)
 
-Built as the upstream companion to [`afterpose`](https://github.com/Latias94/afterpose) (IK, inertialization, foot-planting, spring bone, motion matching, and humanoid retargeting), sharing an ABI-identical 48-byte `Transform` and zero-staging-buffer `PoseWriter` handoff.
+Built as the upstream companion to [`afterpose`](https://github.com/Latias94/afterpose) ([crates.io](https://crates.io/crates/afterpose) · [docs](https://frankorz.com/afterpose/) — IK, inertialization, warping, foot-planting, hit reaction & ragdoll recovery, spring bone, motion matching, and humanoid retargeting), sharing an ABI-identical 48-byte `Transform` and zero-staging-buffer `PoseWriter` handoff.
 
 ---
 
@@ -21,7 +21,7 @@ Built as the upstream companion to [`afterpose`](https://github.com/Latias94/aft
 
 - **`pclip` v0.1 Wire Format & `PDB0`/`PBCK` Streaming**: 16-byte-aligned little-endian `u32` word containers (WebGPU Mega-SSBO ready), arbitrary 1-byte-aligned zero-copy `ClipView::parse_with_limits` with strict untrusted-input bounds, CRC32C integrity, `BNDS` per-segment bounding spheres, `BFSL` depth-bucketed GPU FK schedules, and cold/hot tiered streaming banks (`DatabaseView` / `BulkChunkView`, saving ~58% resident RAM with zero-alloc `HotFallback`).
 - **Stateless `O(1)` Random-Access Decompression**: Zero per-instance playback cursors — instant random scrubbing for Motion Matching and rollback netcode, `O(1)` single-joint queries (`sample_joint`), direct `AoSoA<8>` linear-cursor decoding (`sample_pose`), zero-staging-buffer `PoseWriter` sinks, and exact analytic & smoothed parent-frame velocities.
-- **5-Backend Cross-ISA Bit-Exact Determinism**: Zero transcendentals, zero FMA, exact IEEE-754 `div`/`sqrt`, and fixed reduction trees via `verim` 0.2 guarantee **0-bit deviation** across `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` — verified in real execution across Linux, macOS, Windows, and `wasm32-wasip1` (`node:wasi`, portable `Scalar4` and `+simd128` `Wasm128`) against BLAKE3 golden digest `1010187e21f547d1031e34286b44797b575619a9af9564ca1ea5ef961b49964f`.
+- **5-Backend Cross-ISA Bit-Exact Determinism**: Zero transcendentals, zero FMA, exact IEEE-754 `div`/`sqrt`, and fixed reduction trees via [`verim`](https://crates.io/crates/verim) 0.2 guarantee **0-bit deviation** across `Scalar4 == SSE2 == AVX2 == NEON == Wasm128` — verified in real execution across Linux, macOS, Windows, and `wasm32-wasip1` (`node:wasi`, portable `Scalar4` and `+simd128` `Wasm128`) against BLAKE3 golden digest `1010187e21f547d1031e34286b44797b575619a9af9564ca1ea5ef961b49964f`.
 - **Cache-Friendly `AoSoA<8>` Blending & Zero-Alloc Runtime**: Split `TrBlock8` (224 B) + optional `ScaleBlock8` (96 B) completely skips scale memory for rigid rigs; streaming & batch `PoseBlender` supports per-joint masks, `ClipBinding` coverage masks, threshold rest-pose completion, local & mesh-space additive/subtractive layers, and `DirectionAndLength` root motion blending — verified at **0 heap allocations** on every runtime hot path.
 - **Offline V2 Bit-Rate Optimizer & Additive Base Cooking (`prepose-cook`)**: Layered bone precision presets (`PrecisionContact` ≤ 0.01 mm for feet/pelvis, `StandardLimb` ≤ 0.1 mm, `SocketAttachment` enlarged weapon/camera shell, `Cosmetic` ≤ 1.0 mm), continuous-sphere spectral error bounds, `RawAdditiveBase` / `compute_additive_clip` composed-pose optimization (`6.3×–6.7×` tighter composed additive error), real runtime `f32` `local_to_model` certification, and 100% byte-identical serial vs. `rayon` output.
 - **Fast-Path LOD FK, DQS & WebGPU Compute on Metal and Vulkan**: `FullAffine` and Maya `segmentScaleCompensate` (`IgnoreParentScale`), `CompiledLodMask` ancestor closures, mapped GPU `Mat4`/`Affine3A` palettes, rigid `DualQuat` export, and embedded `#![no_std]` WGSL compute shaders (`prepose::shaders`, verified on Apple Metal and NVIDIA Vulkan via `wgpu 31` + `naga 31`).
@@ -304,9 +304,10 @@ See [`SCOPE.md`](SCOPE.md) for explicit non-goals, [`CONTRIBUTING.md`](CONTRIBUT
 ## Architecture & Acknowledgments
 
 `prepose` is a clean-room pure-Rust design inspired by public formats, papers, and algorithmic insights from the open-source animation community, including:
-- **ACL v2** (`nfrechette/acl`, MIT) — uniformly sampled segmented bitstreams, two-level range reduction, hierarchical virtual-shell FK error measurement, `OutputWriter` monomorphization, and tiered streaming databases
-- **ozz-animation** (`guillaumeblanc/ozz-animation`, MIT) — wide SoA pose blending, per-joint masks, rest-pose weight completion, and `DirectionAndLength` root motion blending
-- **RTM** (`nfrechette/rtm`, MIT) — SIMD quaternion bit-unpacking and cross-backend scalar/SIMD parity testing
+- [**ACL v2**](https://github.com/nfrechette/acl) (MIT) — uniformly sampled segmented bitstreams, two-level range reduction, hierarchical virtual-shell FK error measurement, `OutputWriter` monomorphization, and tiered streaming databases
+- [**ozz-animation**](https://github.com/guillaumeblanc/ozz-animation) (MIT) — wide SoA pose blending, per-joint masks, rest-pose weight completion, and `DirectionAndLength` root motion blending
+- [**RTM**](https://github.com/nfrechette/rtm) (MIT) — SIMD quaternion bit-unpacking and cross-backend scalar/SIMD parity testing
+- [**verim**](https://crates.io/crates/verim) — cross-ISA deterministic SIMD math backend powering `prepose`'s 5-backend bit-exact parity (`Scalar4 == SSE2 == AVX2 == NEON == Wasm128`)
 
 ---
 
