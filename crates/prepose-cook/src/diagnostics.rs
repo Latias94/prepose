@@ -1,5 +1,6 @@
 //! Read-only inspection of authored assets before normalization or compression.
 use super::*;
+use error_metric::Point;
 use prepose::NO_PARENT;
 
 /// A potential authoring issue reported independently of cook errors.
@@ -81,7 +82,7 @@ impl AssetReport {
         }
     }
     fn scale(&mut self, joint: usize, key: Option<usize>, scale: Vec3) {
-        if scale.min_element() < 0.0 {
+        if scale.to_array().iter().any(|&v| v < 0.0) {
             self.push(Some(joint), key, AssetDiagnosticKind::NegativeScale);
         }
     }
@@ -103,8 +104,15 @@ impl AssetReport {
                     end - times_sec[i]
                 }
             };
-            let speed = f64::from(math::vec3_length(pair[1] - pair[0])) / seconds;
-            if seconds > 0.0 && seconds.is_finite() && speed.is_finite() {
+            if !pair[0].is_finite()
+                || !pair[1].is_finite()
+                || !seconds.is_finite()
+                || seconds <= 0.0
+            {
+                continue;
+            }
+            let speed = (Point::from(pair[1]) - Point::from(pair[0])).norm() / seconds;
+            if speed.is_finite() {
                 steps.push((i + 1, speed));
             }
         }
@@ -146,8 +154,10 @@ pub fn diagnose_clip(skeleton: &RawSkeleton, clip: &RawClip) -> AssetReport {
 /// trajectory, each skeleton root's translation is inspected separately.
 ///
 /// The static tail counts redundant frames on the uniform playback grid across
-/// all transforms, independent root motion and scalar curves. Antipodal quaternions
-/// represent the same pose. Cubic and STEP tracks preserve their authored signs.
+/// all transforms, independent root motion and scalar curves at `f32` precision.
+/// Antipodal rotations compare equal except for additive joint half-turns, where
+/// the authored hemisphere determines the direction at partial weight. Cubic and
+/// STEP tracks preserve their authored signs during sampling.
 pub fn diagnose_clip_with_velocity_threshold(
     skeleton: &RawSkeleton,
     clip: &RawClip,
@@ -159,6 +169,7 @@ pub fn diagnose_clip_with_velocity_threshold(
         report.rotation(Some(j), None, t.rotation);
         report.scale(j, None, t.scale);
         if skeleton.parents.get(j).is_some_and(|&p| p != NO_PARENT)
+            && t.translation.is_finite()
             && math::vec3_length(t.translation) <= 1e-6
         {
             report.push(Some(j), None, AssetDiagnosticKind::DegenerateBone);
@@ -200,6 +211,130 @@ mod tests {
     use super::*;
     use AssetDiagnosticKind::*;
     use RawKeyframeTrack::{Sparse, Uniform};
+
+    #[test]
+    fn constant_sparse_rotation_repeats_at_playback_precision() {
+        let clip = RawClip {
+            joints: vec![RawJointTrack {
+                rotation: Some(Sparse {
+                    times_sec: vec![0., 1.],
+                    values: vec![Quat::from_xyzw(0., 0., 0.6, 0.8); 2],
+                    in_tangents: None,
+                    out_tangents: None,
+                    interpolation: RawInterpolation::Linear,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(preprocess::static_tail(&clip).unwrap(), (31, 30));
+    }
+
+    #[test]
+    fn only_additive_half_turns_distinguish_antipodes() {
+        for additive_mode in [
+            AdditiveMode::None,
+            AdditiveMode::LocalRightMul,
+            AdditiveMode::MeshSpace,
+        ] {
+            for q in [Quat::from_xyzw(1., 0., 0., 0.), Quat::IDENTITY] {
+                let clip = RawClip {
+                    additive_mode,
+                    joints: vec![RawJointTrack {
+                        rotation: Some(Uniform(vec![q, -q])),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let repeats = additive_mode == AdditiveMode::None || q.w != 0.;
+                assert_eq!(
+                    preprocess::static_tail(&clip).unwrap(),
+                    (2, usize::from(repeats))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_zero_changes_floored_scale_but_not_translation() {
+        for axis in 0..3 {
+            let mut negative = Vec3::ZERO;
+            negative[axis] = -0.;
+            let track = Uniform(vec![Vec3::ZERO, negative, Vec3::ZERO, negative]);
+            let mut clip = RawClip {
+                joints: vec![RawJointTrack {
+                    translation: Some(track.clone()),
+                    scale: Some(track),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(preprocess::static_tail(&clip).unwrap(), (4, 0));
+            clip.joints[0].scale = None;
+            assert_eq!(preprocess::static_tail(&clip).unwrap(), (4, 3));
+        }
+    }
+
+    #[test]
+    fn extreme_finite_root_step_survives_subtraction_and_norm() {
+        let mut report = AssetReport::default();
+        let p = Vec3::X * f32::MAX;
+        report.trajectory(None, &Uniform(vec![-p, -p, p, p]), 0.5, 6.);
+        assert_eq!(
+            report.diagnostics,
+            [AssetDiagnostic {
+                joint: None,
+                key: Some(2),
+                kind: RootVelocitySpike {
+                    speed: 4. * f64::from(f32::MAX),
+                    median: 0.
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn invalid_root_endpoints_do_not_lower_the_median() {
+        for axis in 0..3 {
+            let mut invalid = Vec3::ZERO;
+            invalid[axis] = f32::NAN;
+            let mut report = AssetReport::default();
+            report.trajectory(
+                None,
+                &Uniform(vec![Vec3::ZERO, invalid, Vec3::ZERO, Vec3::X]),
+                1.,
+                6.,
+            );
+            assert!(report.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn nan_axis_neither_hides_negative_scale_nor_implies_a_short_bone() {
+        for axis in 0..3 {
+            let mut offset = Vec3::ZERO;
+            offset[axis] = f32::NAN;
+            let mut scale = Vec3::ONE;
+            scale[axis] = f32::NAN;
+            scale[(axis + 1) % 3] = -1.;
+            let sk = RawSkeleton {
+                parents: vec![NO_PARENT, 0],
+                rest_pose: vec![
+                    Transform::IDENTITY,
+                    Transform::new(offset, Quat::IDENTITY, scale),
+                ],
+                ..Default::default()
+            };
+            assert_eq!(
+                diagnose_clip(&sk, &RawClip::default()).diagnostics,
+                [AssetDiagnostic {
+                    joint: Some(1),
+                    key: None,
+                    kind: NegativeScale,
+                }]
+            );
+        }
+    }
 
     #[test]
     fn locations_and_severity_use_unmodified_source_keys() {

@@ -75,7 +75,7 @@ impl Gpu {
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (count * size_of::<T>()) as u64,
-            usage: Usage::STORAGE | Usage::COPY_SRC,
+            usage: Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -112,7 +112,11 @@ impl Gpu {
     }
 
     pub fn submit_and_wait(&self, encoder: wgpu::CommandEncoder) {
-        self.queue.submit([encoder.finish()]);
+        self.submit_commands_and_wait(encoder.finish());
+    }
+
+    pub fn submit_commands_and_wait(&self, commands: wgpu::CommandBuffer) {
+        self.queue.submit([commands]);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();

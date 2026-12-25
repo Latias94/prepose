@@ -14,7 +14,9 @@ use prepose::{
     local_to_skinning_matrices,
 };
 
-/// Hash all pipeline stages using the requested blend backend.
+/// Hash all pipeline stages. `mode` selects the blend backend only.
+/// `ClipView` always decodes with `Auto`. The integration parity test forces
+/// decode backends separately through `DatabaseView::with_simd_mode`.
 pub fn compute_pipeline_digest(mode: SimdMode) -> blake3::Hash {
     let fixture = make_humanoid_fixture(65, 64, 0x5EED_C0DE, true);
     let report = cook_fixture(&fixture);
@@ -248,7 +250,7 @@ pub struct ParityReport {
     pub digest: blake3::Hash,
 }
 
-/// Check dispatch and the frozen digest for every mode available on this build.
+/// Check dispatch and the frozen digest for every blend mode available on this build.
 pub fn verify_all_backends() -> Result<ParityReport, String> {
     let scalar4 = SimdLevel::resolve(SimdMode::Scalar4);
     let wide4 = SimdLevel::resolve(SimdMode::Wide4);

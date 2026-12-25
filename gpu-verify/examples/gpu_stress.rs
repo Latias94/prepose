@@ -37,10 +37,8 @@ fn read_rows<T: bytemuck::Pod>(gpu: &Gpu, src: &Buffer, rows: &[usize], joints: 
     gpu.read(&packed)
 }
 
-fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
-    let clip = ClipView::parse(&rig.bytes).unwrap();
-    let bfs = clip.bfs_schedule().unwrap();
-    let n = rig.skeleton.parents.len();
+fn stress_inputs(clip: ClipView<'_>, rows: usize) -> (Vec<GpuDecodeInstance>, [usize; 12]) {
+    let n = usize::from(clip.header().joint_count);
     let instances: Vec<_> = (0..rows)
         .map(|i| GpuDecodeInstance {
             clip_word_offset: 0,
@@ -51,6 +49,39 @@ fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
             joint_count: n as u32,
         })
         .collect();
+    // Interpolate across both segment boundaries and the loop seam.
+    assert_eq!(
+        (clip.header().logical_frames, clip.header().segment_shift),
+        (41, 4)
+    );
+    let [first, second, seam] = [15, 31, 40].map(|frame| {
+        instances
+            .iter()
+            .position(|i| i.frame == frame && i.fraction_u16 != 0)
+            .expect("missing segment boundary sample")
+    });
+    let sample = [
+        0,
+        1,
+        first,
+        second,
+        seam,
+        63,
+        64,
+        rows / 4,
+        rows / 2,
+        rows * 3 / 4,
+        rows - 2,
+        rows - 1,
+    ];
+    (instances, sample)
+}
+
+fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
+    let clip = ClipView::parse(&rig.bytes).unwrap();
+    let bfs = clip.bfs_schedule().unwrap();
+    let n = rig.skeleton.parents.len();
+    let (instances, sample) = stress_inputs(clip, rows);
     let pool = gpu.upload(&rig.bytes, Usage::STORAGE);
     let params = gpu.upload(&instances, Usage::STORAGE);
     let rest = gpu.upload(&rig.skeleton.rest_pose, Usage::STORAGE);
@@ -99,8 +130,7 @@ fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
         "{rows} instances x {n} joints, SSBO bytes [pool, instances, rest, parents, bind, locals, models, skins, rotations] = {sizes:?}, total {}",
         sizes.iter().sum::<u64>()
     );
-    let run = |decode: bool, fk: bool| {
-        let mut encoder = gpu.encoder();
+    let encode = |mut encoder: wgpu::CommandEncoder, decode: bool, fk: bool| {
         if decode {
             gpu.dispatch(
                 &mut encoder,
@@ -123,11 +153,9 @@ fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
                 );
             }
         }
-        let start = Instant::now();
-        gpu.submit_and_wait(encoder);
-        start.elapsed()
+        encoder.finish()
     };
-    run(true, true);
+    gpu.submit_commands_and_wait(encode(gpu.encoder(), true, true));
     for (name, decode, fk) in [
         ("decode", true, false),
         ("BFSL", false, true),
@@ -135,7 +163,10 @@ fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
     ] {
         let mut times = [std::time::Duration::ZERO; 9];
         for t in &mut times {
-            *t = run(decode, fk);
+            let commands = encode(gpu.encoder(), decode, fk);
+            let start = Instant::now();
+            gpu.submit_commands_and_wait(commands);
+            *t = start.elapsed();
         }
         times.sort_unstable();
         println!(
@@ -143,17 +174,13 @@ fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
             times[4].as_secs_f64() * 1000.0
         );
     }
-    let sample = [
-        0,
-        1,
-        63,
-        64,
-        rows / 4,
-        rows / 2,
-        rows * 3 / 4,
-        rows - 2,
-        rows - 1,
-    ];
+    // A missed write in this pass must not inherit a valid timed result.
+    let mut verify = gpu.encoder();
+    for output in [&locals, &models, &skins, &rotations] {
+        verify.clear_buffer(output, 0, None);
+    }
+    gpu.submit_commands_and_wait(encode(verify, true, true));
+
     let times =
         sample.map(|i| SampleTime::new(instances[i].frame, instances[i].fraction_u16 as u16));
     oracle::Output {
@@ -170,15 +197,43 @@ fn stress(gpu: &Gpu, rig: &fixtures::Rig, rows: usize) {
     );
 }
 
-fn main() {
-    let Some(gpu) = Gpu::new() else { return };
+const ROW_COUNTS: [usize; 3] = [1_000, 10_000, 50_000];
+
+fn rigid_fixture() -> fixtures::Rig {
     // A 24-joint body keeps even the largest matrix array under the portable
     // 128 MiB storage binding limit, with one dispatch per BFSL level.
-    let rig = fixtures::rigs()
+    fixtures::rigs()
         .into_iter()
         .find(|r| r.name == "rigid")
-        .unwrap();
-    for rows in [1_000, 10_000, 50_000] {
+        .unwrap()
+}
+
+fn main() {
+    let Some(gpu) = Gpu::new() else { return };
+    let rig = rigid_fixture();
+    for rows in ROW_COUNTS {
         stress(&gpu, &rig, rows);
+    }
+}
+
+#[test]
+fn spot_checks_cross_every_rigid_segment_end() {
+    let rig = rigid_fixture();
+    let clip = ClipView::parse(&rig.bytes).unwrap();
+    assert!(clip.header().is_loop_wrap());
+    for rows in ROW_COUNTS {
+        let (instances, sample) = stress_inputs(clip, rows);
+        let mut end = 0;
+        for segment in 0..clip.header().segment_count {
+            end += u32::from(clip.segment_desc(segment).unwrap().frame_count);
+            assert!(
+                sample.iter().any(|&row| {
+                    let instance = instances[row];
+                    instance.frame == end - 1 && instance.fraction_u16 != 0
+                }),
+                "missing frame {} at {rows} rows",
+                end - 1
+            );
+        }
     }
 }

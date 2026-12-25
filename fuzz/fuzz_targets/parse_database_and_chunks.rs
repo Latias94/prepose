@@ -3,28 +3,25 @@
 
 use libfuzzer_sys::fuzz_target;
 use prepose::{
-    BulkChunkView, ClipBindingRef, ClipView, DatabaseLimits, DatabaseView, JointVelocity,
-    LocalPose, SampleTime, ValidationLimits,
+    BulkChunkView, ChunkProvider, ClipBindingRef, ClipView, DatabaseLimits, DatabaseView,
+    JointVelocity, LocalPose, SampleTime, ValidationLimits,
 };
 
-fn assert_finite_pose(pose: prepose::LocalPoseRef<'_>) {
-    for b in pose.tr_blocks() {
-        for arr in [&b.tx, &b.ty, &b.tz, &b.rx, &b.ry, &b.rz, &b.rw] {
-            for &v in arr {
-                assert!(v.is_finite(), "non-finite TR output from DatabaseView");
-            }
-        }
+struct SingleChunkProvider<'a>(Option<BulkChunkView<'a>>);
+
+impl ChunkProvider for SingleChunkProvider<'_> {
+    fn get_chunk(&self, chunk_id: u32) -> Option<BulkChunkView<'_>> {
+        self.0.filter(|c| c.chunk_id() == chunk_id)
     }
-    if !pose.all_scales_unit()
-        && let Some(scales) = pose.scale_blocks()
-    {
-        for b in scales {
-            for arr in [&b.sx, &b.sy, &b.sz] {
-                for &v in arr {
-                    assert!(v.is_finite(), "non-finite scale output from DatabaseView");
-                }
-            }
-        }
+}
+
+fn assert_finite_pose(pose: prepose::LocalPoseRef<'_>) {
+    for j in 0..pose.joint_count() {
+        let tf = pose.transform(j);
+        assert!(
+            tf.translation.is_finite() && tf.rotation.is_finite() && tf.scale.is_finite(),
+            "non-finite TRS output from DatabaseView"
+        );
     }
 }
 
@@ -49,19 +46,23 @@ fuzz_target!(|data: &[u8]| {
         verify_checksum: false,
     };
 
-    // 1. Direct container fuzzing on the full buffer.
     let _ = DatabaseView::parse_with_limits(data, strict_db);
     let _ = BulkChunkView::parse_with_limits(data, strict_db);
     let _ = DatabaseView::parse_with_limits(data, relaxed_db);
     let _ = BulkChunkView::parse_with_limits(data, relaxed_db);
 
-    // 2. Three-way split: [dir_len: u16, chunk_len: u16, dir..., chunk..., hot_clip...].
-    if data.len() < 4 {
+    // Reserve 4 independent query bytes before the length headers so query parameters
+    // do not alias 16-byte-aligned container lengths.
+    if data.len() < 8 {
         return;
     }
-    let dir_len = usize::from(u16::from_le_bytes([data[0], data[1]]));
-    let chunk_len = usize::from(u16::from_le_bytes([data[2], data[3]]));
-    let rest_bytes = &data[4..];
+    let q_clip = data[0];
+    let q_frame = data[1];
+    let q_frac = data[2];
+    let q_joint = data[3];
+    let dir_len = usize::from(u16::from_le_bytes([data[4], data[5]]));
+    let chunk_len = usize::from(u16::from_le_bytes([data[6], data[7]]));
+    let rest_bytes = &data[8..];
     if dir_len > rest_bytes.len() || chunk_len > rest_bytes.len() - dir_len {
         return;
     }
@@ -88,60 +89,72 @@ fuzz_target!(|data: &[u8]| {
     let clip_id = if db.clip_count() == 0 {
         0
     } else {
-        u32::from(data.last().copied().unwrap_or(0)) % db.clip_count()
+        u32::from(q_clip) % db.clip_count()
     };
-    let frame = if hdr.logical_frames == 0 {
+    let last_frame = hdr.logical_frames.saturating_sub(1);
+    let rand_frame = if hdr.logical_frames == 0 {
         0
     } else {
-        u32::from(data[0]) % hdr.logical_frames
+        u32::from(q_frame) % hdr.logical_frames
     };
-    let t = SampleTime::new(frame, u16::from(data[1]).wrapping_mul(257));
-    let mounted = [chunk];
+    let seg_tail = (rand_frame | 15).min(last_frame);
+    let times = [
+        SampleTime::new(rand_frame, u16::from(q_frac).wrapping_mul(257)),
+        SampleTime::new(seg_tail, 32_768),
+        SampleTime::new(last_frame, 49_152),
+    ];
+    let mounted = SingleChunkProvider(chunk);
 
-    for provider in [
-        &() as &dyn prepose::ChunkProvider,
-        &mounted as &dyn prepose::ChunkProvider,
-    ] {
-        if db
-            .sample_pose(
-                clip_id,
-                hot,
-                t,
-                binding,
-                Some(rest.as_ref()),
-                provider,
-                &mut out.as_mut(),
-            )
-            .is_ok()
-        {
-            assert_finite_pose(out.as_ref());
-        }
-        if db
-            .sample_with_velocity(
-                clip_id,
-                hot,
-                t,
-                binding,
-                Some(rest.as_ref()),
-                provider,
-                &mut out.as_mut(),
-                vels.as_mut_slice(),
-            )
-            .is_ok()
-        {
-            assert_finite_pose(out.as_ref());
-            for v in &vels {
-                assert!(v.linear.is_finite() && v.angular.is_finite());
+    for provider in [&() as &dyn ChunkProvider, &mounted as &dyn ChunkProvider] {
+        for t in times {
+            if db
+                .sample_pose(
+                    clip_id,
+                    hot,
+                    t,
+                    binding,
+                    Some(rest.as_ref()),
+                    provider,
+                    &mut out.as_mut(),
+                )
+                .is_ok()
+            {
+                assert_finite_pose(out.as_ref());
             }
-        }
-        if jcount > 0 {
-            let j = usize::from(data[2]) % jcount;
-            if let Ok((tf, _)) = db.sample_joint(clip_id, hot, t, j, None, provider) {
-                assert!(
-                    tf.translation.is_finite()
-                        && tf.rotation.is_finite()
-                        && tf.scale.is_finite()
-                );
+            if db
+                .sample_with_velocity(
+                    clip_id,
+                    hot,
+                    t,
+                    binding,
+                    Some(rest.as_ref()),
+                    provider,
+                    &mut out.as_mut(),
+                    vels.as_mut_slice(),
+                )
+                .is_ok()
+            {
+                assert_finite_pose(out.as_ref());
+                for v in &vels {
+                    assert!(v.linear.is_finite() && v.angular.is_finite());
+                }
+            }
+            if jcount > 0 {
+                let j = usize::from(q_joint) % jcount;
+                if let Ok((tf, _)) = db.sample_joint(
+                    clip_id,
+                    hot,
+                    t,
+                    j,
+                    Some(rest.as_ref().transform(j)),
+                    provider,
+                ) {
+                    assert!(
+                        tf.translation.is_finite()
+                            && tf.rotation.is_finite()
+                            && tf.scale.is_finite()
+                    );
+                }
             }
         }
     }

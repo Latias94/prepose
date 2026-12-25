@@ -263,6 +263,9 @@ fn validate<K: Key>(track: &RawKeyframeTrack<K>, rate: Rate) -> Result<usize> {
     }
     Ok(n)
 }
+fn frame_time(frame: usize, rate: Rate) -> f64 {
+    (frame as f64 * rate.1 as f64) / rate.0 as f64
+}
 fn sample<K: Key>(track: &RawKeyframeTrack<K>, frame: usize, rate: Rate) -> Result<Wide> {
     use RawKeyframeTrack::*;
     let v = match track {
@@ -278,7 +281,7 @@ fn sample<K: Key>(track: &RawKeyframeTrack<K>, frame: usize, rate: Rate) -> Resu
             out_tangents,
             interpolation,
         } => {
-            let time = (frame as f64 * rate.1 as f64) / rate.0 as f64;
+            let time = frame_time(frame, rate);
             let i = times_sec.partition_point(|&t| t <= time).saturating_sub(1);
             let a = values[i].wide();
             if time <= times_sec[i]
@@ -628,8 +631,51 @@ fn grid(clip: &RawClip, rate: Rate) -> Result<usize> {
     }
     Ok(n)
 }
-// Scan back only as far as the shortest static suffix. Reuse the cooker's
-// grid and interpolation rules, including spline tangents and held last keys.
+// The grid has already validated the keys. Skip the held suffix, but include
+// the last interpolated frame when the final key lies between grid samples.
+fn shorten_tail<K: Key>(
+    track: &RawKeyframeTrack<K>,
+    n: usize,
+    rate: Rate,
+    tail: &mut usize,
+    mut same: impl FnMut(Value, Value) -> bool,
+) -> Result<()> {
+    if *tail == 0 {
+        return Ok(());
+    }
+    let held_from = match track {
+        RawKeyframeTrack::Uniform(values) => values
+            .len()
+            .checked_sub(1)
+            .ok_or(Invalid("empty channel on nonempty grid"))?,
+        RawKeyframeTrack::Sparse { times_sec, .. } => {
+            if times_sec.len() == 1 {
+                return Ok(());
+            }
+            let time = times_sec[times_sec.len() - 1];
+            let frame = (time * rate.0 as f64 / rate.1 as f64) as usize;
+            frame + usize::from(frame_time(frame, rate) < time)
+        }
+    };
+    let end = held_from.min(n - 1);
+    let first = n - 1 - *tail;
+    if end <= first {
+        return Ok(());
+    }
+    let last = narrow(sample(track, end, rate)?)?;
+    for frame in (first..end).rev() {
+        if !same(narrow(sample(track, frame, rate)?)?, last) {
+            *tail = n - 2 - frame;
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn same_rotation(mode: AdditiveMode) -> impl Fn(Value, Value) -> bool {
+    move |a, b| a == b || ((mode == AdditiveMode::None || b[3] != 0.) && a == b.map(|v| -v))
+}
+
 pub(super) fn static_tail(clip: &RawClip) -> Result<(usize, usize)> {
     let rate = (clip.sample_rate_num, clip.sample_rate_den);
     if rate.0 == 0 || rate.1 == 0 {
@@ -639,40 +685,34 @@ pub(super) fn static_tail(clip: &RawClip) -> Result<(usize, usize)> {
     if n < 2 {
         return Ok((n, 0));
     }
-    fn shorten<K: Key>(
-        track: &RawKeyframeTrack<K>,
-        n: usize,
-        rate: Rate,
-        tail: &mut usize,
-    ) -> Result<()> {
-        if *tail == 0 {
-            return Ok(());
-        }
-        let last = sample(track, n - 1, rate)?;
-        for i in 1..=*tail {
-            let value = sample(track, n - 1 - i, rate)?;
-            if value != last && !(K::ROT && value == last.map(|x| -x)) {
-                *tail = i - 1;
-                break;
-            }
-        }
-        Ok(())
-    }
+    let equal = |a, b| a == b;
     let mut tail = n - 1;
     for joint in &clip.joints {
-        for track in [&joint.translation, &joint.scale].into_iter().flatten() {
-            shorten(track, n, rate, &mut tail)?;
+        if let Some(track) = &joint.translation {
+            shorten_tail(track, n, rate, &mut tail, equal)?;
+        }
+        if let Some(track) = &joint.scale {
+            // Scale flooring uses copysign, so opposite zeros become distinct.
+            shorten_tail(track, n, rate, &mut tail, |a, b| {
+                a.map(f32::to_bits) == b.map(f32::to_bits)
+            })?;
         }
         if let Some(track) = &joint.rotation {
-            shorten(track, n, rate, &mut tail)?;
+            shorten_tail(track, n, rate, &mut tail, same_rotation(clip.additive_mode))?;
         }
     }
     if let Some(root) = &clip.root_motion {
-        shorten(&root.translations, n, rate, &mut tail)?;
-        shorten(&root.rotations, n, rate, &mut tail)?;
+        shorten_tail(&root.translations, n, rate, &mut tail, equal)?;
+        shorten_tail(
+            &root.rotations,
+            n,
+            rate,
+            &mut tail,
+            same_rotation(AdditiveMode::None),
+        )?;
     }
     for track in &clip.scalars {
-        shorten(&track.values, n, rate, &mut tail)?;
+        shorten_tail(&track.values, n, rate, &mut tail, equal)?;
     }
     Ok((n, tail))
 }
@@ -1041,4 +1081,36 @@ fn prepare_impl<'a>(
         .segment_shift
         .unwrap_or(if source.n <= 32 { 5 } else { 4 });
     Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RawKeyframeTrack::{Sparse, Uniform};
+
+    #[test]
+    fn million_frame_tail_skips_single_keys_and_held_frames() {
+        let sparse = |times_sec, values| Sparse {
+            times_sec,
+            values,
+            in_tangents: None,
+            out_tangents: None,
+            interpolation: RawInterpolation::Linear,
+        };
+        for (track, expected_tail, expected_comparisons) in [
+            (Uniform(vec![1.]), 999_999, 0),
+            (sparse(vec![999_999.], vec![1.]), 999_999, 0),
+            (Uniform(vec![0., 1.]), 999_998, 1),
+            (sparse(vec![0., 1.25], vec![0., 1.]), 999_997, 1),
+        ] {
+            let mut tail = 999_999;
+            let mut comparisons = 0;
+            shorten_tail(&track, 1_000_000, (1, 1), &mut tail, |a, b| {
+                comparisons += 1;
+                a == b
+            })
+            .unwrap();
+            assert_eq!((tail, comparisons), (expected_tail, expected_comparisons));
+        }
+    }
 }

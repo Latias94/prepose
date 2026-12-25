@@ -7,31 +7,16 @@ use prepose::{
 };
 
 fn assert_finite_pose(pose: prepose::LocalPoseRef<'_>) {
-    for b in pose.tr_blocks() {
-        for arr in [&b.tx, &b.ty, &b.tz, &b.rx, &b.ry, &b.rz, &b.rw] {
-            for &v in arr {
-                assert!(v.is_finite(), "non-finite TR output from validated ClipView");
-            }
-        }
-    }
-    if !pose.all_scales_unit()
-        && let Some(scales) = pose.scale_blocks()
-    {
-        for b in scales {
-            for arr in [&b.sx, &b.sy, &b.sz] {
-                for &v in arr {
-                    assert!(
-                        v.is_finite(),
-                        "non-finite scale output from validated ClipView"
-                    );
-                }
-            }
-        }
+    for j in 0..pose.joint_count() {
+        let tf = pose.transform(j);
+        assert!(
+            tf.translation.is_finite() && tf.rotation.is_finite() && tf.scale.is_finite(),
+            "non-finite TRS output from validated ClipView"
+        );
     }
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Strict checksum-verified parse must never panic.
     let strict_limits = ValidationLimits {
         max_bytes: 512 * 1024,
         max_joints: 256,
@@ -42,8 +27,6 @@ fuzz_target!(|data: &[u8]| {
     };
     let _ = ClipView::parse_with_limits(data, strict_limits);
 
-    // 2. Checksum-relaxed parse lets libFuzzer mutate bitstreams, segment descriptors,
-    //    ranges, and TLV metadata deeply without stalling on CRC32C.
     let fuzz_limits = ValidationLimits {
         verify_checksum: false,
         ..strict_limits
@@ -62,7 +45,6 @@ fuzz_target!(|data: &[u8]| {
     let mut out = LocalPose::identity(jcount, true);
     let mut vels = vec![JointVelocity::ZERO; jcount];
 
-    // Derive deterministic query timestamps from tail bytes.
     let b0 = data.last().copied().unwrap_or(0) as u32;
     let b1 = data.get(data.len().saturating_sub(2)).copied().unwrap_or(0) as u16;
     let frame = if hdr.logical_frames == 0 {
@@ -98,13 +80,7 @@ fuzz_target!(|data: &[u8]| {
         }
 
         if clip
-            .sample_smoothed_velocity(
-                t,
-                2,
-                binding,
-                Some(rest.as_ref()),
-                vels.as_mut_slice(),
-            )
+            .sample_smoothed_velocity(t, 2, binding, Some(rest.as_ref()), vels.as_mut_slice())
             .is_ok()
         {
             for v in &vels {
@@ -115,19 +91,17 @@ fuzz_target!(|data: &[u8]| {
 
     if jcount > 0 {
         let j = (b0 as usize) % jcount;
-        if let Ok(tf) = clip.sample_joint(t0, j, None) {
+        if let Ok(tf) = clip.sample_joint(t0, j, Some(rest.as_ref().transform(j))) {
             assert!(
-                tf.translation.is_finite()
-                    && tf.rotation.is_finite()
-                    && tf.scale.is_finite()
+                tf.translation.is_finite() && tf.rotation.is_finite() && tf.scale.is_finite()
             );
         }
     }
 
-    if hdr.has_root_motion() {
-        if let Ok(delta) = clip.sample_root_delta(RootTime::new(-1, t0), RootTime::new(1, t1)) {
-            assert!(delta.translation.is_finite() && delta.rotation.is_finite());
-        }
+    if hdr.has_root_motion()
+        && let Ok(delta) = clip.sample_root_delta(RootTime::new(-1, t0), RootTime::new(1, t1))
+    {
+        assert!(delta.translation.is_finite() && delta.rotation.is_finite());
     }
 
     if hdr.has_scalar_curves() && hdr.scalar_track_count > 0 {

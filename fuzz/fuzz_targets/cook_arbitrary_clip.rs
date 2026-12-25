@@ -3,9 +3,9 @@
 
 use glam::{Quat, Vec3};
 use libfuzzer_sys::fuzz_target;
-use prepose::{ClipBindingRef, ClipView, LocalPose, NO_PARENT, SampleTime, Transform};
+use prepose::{ClipBindingRef, ClipView, LocalPose, SampleError, SampleTime, Transform, NO_PARENT};
 use prepose_cook::{
-    CookConfig, RawClip, RawJointTrack, RawKeyframeTrack, RawSkeleton, cook, diagnose_clip,
+    cook, diagnose_clip, CookConfig, RawClip, RawJointTrack, RawKeyframeTrack, RawSkeleton,
 };
 
 struct Cursor<'a> {
@@ -66,15 +66,12 @@ fuzz_target!(|data: &[u8]| {
     let mut joints = Vec::with_capacity(joint_count);
     for _ in 0..joint_count {
         let mask = cur.u8();
-        let translation = (mask & 1 != 0).then(|| {
-            RawKeyframeTrack::Uniform((0..frame_count).map(|_| cur.vec3()).collect())
-        });
-        let rotation = (mask & 2 != 0).then(|| {
-            RawKeyframeTrack::Uniform((0..frame_count).map(|_| cur.quat()).collect())
-        });
-        let scale = (mask & 4 != 0).then(|| {
-            RawKeyframeTrack::Uniform((0..frame_count).map(|_| cur.vec3()).collect())
-        });
+        let translation = (mask & 1 != 0)
+            .then(|| RawKeyframeTrack::Uniform((0..frame_count).map(|_| cur.vec3()).collect()));
+        let rotation = (mask & 2 != 0)
+            .then(|| RawKeyframeTrack::Uniform((0..frame_count).map(|_| cur.quat()).collect()));
+        let scale = (mask & 4 != 0)
+            .then(|| RawKeyframeTrack::Uniform((0..frame_count).map(|_| cur.vec3()).collect()));
         joints.push(RawJointTrack {
             translation,
             rotation,
@@ -101,26 +98,39 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    // Any accepted cook output MUST parse cleanly under strict checksum validation
-    // and decode exclusively finite transforms.
+    // Any accepted cook output MUST parse cleanly under strict checksum validation.
     let view = ClipView::parse(&report.bytes).expect("cooked clip must parse cleanly");
     let binding = ClipBindingRef::Identity {
         joint_count: usize::from(view.header().joint_count),
     };
-    let rest = LocalPose::identity(joint_count, true);
+    let rest = LocalPose::from_transforms(&skeleton.rest_pose);
     let mut out = LocalPose::identity(joint_count, true);
+
+    if view.header().logical_frames == 0 {
+        let err = view
+            .sample_pose(
+                SampleTime::ZERO,
+                binding,
+                Some(rest.as_ref()),
+                &mut out.as_mut(),
+            )
+            .expect_err("zero-frame cooked clip must return EmptyClip");
+        assert_eq!(err, SampleError::EmptyClip);
+        return;
+    }
+
     view.sample_pose(
         SampleTime::ZERO,
         binding,
         Some(rest.as_ref()),
         &mut out.as_mut(),
     )
-    .expect("cooked clip must sample cleanly");
-    for b in out.as_ref().tr_blocks() {
-        for arr in [&b.tx, &b.ty, &b.tz, &b.rx, &b.ry, &b.rz, &b.rw] {
-            for &v in arr {
-                assert!(v.is_finite(), "non-finite TR output from cooked clip");
-            }
-        }
+    .expect("non-empty cooked clip must sample cleanly");
+    for j in 0..out.as_ref().joint_count() {
+        let tf = out.as_ref().transform(j);
+        assert!(
+            tf.translation.is_finite() && tf.rotation.is_finite() && tf.scale.is_finite(),
+            "non-finite TRS output from cooked clip"
+        );
     }
 });
