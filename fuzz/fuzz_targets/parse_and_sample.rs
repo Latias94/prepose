@@ -55,7 +55,7 @@ fuzz_target!(|data: &[u8]| {
     let hdr = clip.header();
     let jcount = usize::from(hdr.joint_count);
     let binding = ClipBindingRef::Identity {
-        joint_count: hdr.joint_count,
+        joint_count: jcount,
     };
 
     let rest = LocalPose::identity(jcount, true);
@@ -115,7 +115,7 @@ fuzz_target!(|data: &[u8]| {
 
     if jcount > 0 {
         let j = (b0 as usize) % jcount;
-        if let Ok(tf) = clip.sample_joint(t0, j as u16, None) {
+        if let Ok(tf) = clip.sample_joint(t0, j, None) {
             assert!(
                 tf.translation.is_finite()
                     && tf.rotation.is_finite()
@@ -139,6 +139,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    let _ = clip.bounding_spheres();
+    let _ = clip.segment_bounds(0);
     let _ = clip.bfs_schedule();
 });

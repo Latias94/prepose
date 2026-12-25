@@ -9,11 +9,27 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+glam = { version = "0.34", default-features = false, features = ["std"] }
 prepose = { path = "../crates/prepose", features = ["std"] }
+prepose-cook = { path = "../crates/prepose-cook", default-features = false }
 
 [[bin]]
 name = "parse_and_sample"
 path = "fuzz_targets/parse_and_sample.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_database_and_chunks"
+path = "fuzz_targets/parse_database_and_chunks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cook_arbitrary_clip"
+path = "fuzz_targets/cook_arbitrary_clip.rs"
 test = false
 doc = false
 bench = false
