@@ -2,9 +2,11 @@
 
 Deterministic offline skeletal animation compressor, normalized V2 bit-rate optimizer, base-pose-aware additive cooker, `PDB0`/`PBCK` streaming database packer, and real-decode certifier targeting the [`prepose`](https://crates.io/crates/prepose) `pclip` v0.1 format.
 
+[![CI](https://github.com/Latias94/prepose/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/prepose/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/prepose-cook.svg)](https://crates.io/crates/prepose-cook)
 [![docs.rs](https://docs.rs/prepose-cook/badge.svg)](https://docs.rs/prepose-cook)
 [![Docs & Live Sandbox](https://img.shields.io/badge/docs%20%26%20sandbox-frankorz.com-0891b2.svg)](https://frankorz.com/prepose/)
+[![MSRV: 1.85](https://img.shields.io/badge/MSRV-1.85-orange.svg)](https://frankorz.com/prepose/reference/crates-and-msrv/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/Latias94/prepose/blob/main/LICENSE-MIT)
 
 - **Pure in-memory input**: Zero DCC parser dependencies (`RawSkeleton` + `RawClip` accept uniform or sparse `Linear` / `Step` / `CubicSpline` tracks).
