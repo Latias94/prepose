@@ -24,7 +24,7 @@ pose.mutate_locals_all(|locals| {
 });
 ```
 
-Match `glam` versions, parent ordering, coordinate conventions, joint counts, and scale-inheritance mode (`afterpose::Pose` uses `ScaleInheritance::FullAffine`; clips cooked with `IgnoreParentScale` require matching scale compensation before direct handoff). A single unblended clip can call `view.sample_pose_writer` (or `view.sample_pose_writer_with_velocity` to capture poses and velocities in a single pass) directly with the sink. Use the receiving pose's mutation API so cached models become dirty. Set the character root from the controller and refresh models before spatial constraints read them.
+Match `glam` versions, parent ordering, coordinate conventions, joint counts, and scale-inheritance mode (`afterpose::Pose` uses `ScaleInheritance::FullAffine`; clips cooked with `IgnoreParentScale` require matching scale compensation before direct handoff). When importing via `prepose-baozi` and `afterpose-baozi`, both bridges index the **entire** scene in `baozi::Scene::nodes_preorder()` DFS order (`parent < child`) so clips and downstream rigs share one exact joint index space — do not build a skin-local subset skeleton from a single `Skin`; remap per-skin render palettes through `ExtractedSkeleton::joint_of` / `bone_of` and `Pose::write_skin_matrices_mapped`. A single unblended clip can call `view.sample_pose_writer` (or `view.sample_pose_writer_with_velocity` to capture poses and velocities in a single pass) directly with the sink. Use the receiving pose's mutation API so cached models become dirty. Set the character root from the controller and refresh models before spatial constraints read them.
 
 ## Feed a transition
 

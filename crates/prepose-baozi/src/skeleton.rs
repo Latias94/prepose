@@ -120,10 +120,18 @@ impl ExtractedSkeleton {
     }
 }
 
-/// Extracts a unified DFS pre-order [`RawSkeleton`] from [`Scene::nodes_preorder`].
+/// Extracts a unified DFS pre-order [`RawSkeleton`] over all reachable scene nodes in
+/// [`Scene::nodes_preorder`] order.
 ///
 /// Every parent joint index is strictly smaller than all of its descendant indices
 /// (`parent < child`), and root nodes use [`prepose::NO_PARENT`].
+///
+/// # Indexing contract
+///
+/// Joint indices (`0..len`) always correspond to the whole-scene DFS pre-order rather than a
+/// single `baozi::Skin` joint subset, matching `afterpose-baozi::extract_skeleton` 1:1. Host
+/// engines must keep this unified whole-scene skeleton for runtime sampling and remap per-skin
+/// inverse-bind palettes through [`ExtractedSkeleton::joint_of`] instead of re-indexing per skin.
 pub fn extract_skeleton(
     scene: &Scene,
     config: &SkeletonConfig,

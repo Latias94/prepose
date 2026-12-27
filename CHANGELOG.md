@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Changed
+
+- Upgraded `verim` to `0.4.1` across `prepose` (maintaining 0-bit five-backend cross-ISA parity and MSRV `1.85`) and upgraded `prepose-baozi` to `baozi` `0.4` (breaking public dependency bump; keeps MSRV `1.97` and `glam` `0.34`).
+- Documented the whole-scene `baozi::Scene::nodes_preorder()` DFS joint-indexing contract shared by `prepose-baozi` and `afterpose-baozi` in crate docs and the integration guide so hosts remap per-skin render palettes instead of building skin-local subset skeletons.
+
 ## [0.3.0] - 2026-12-25
 
 ### Changed

@@ -4,6 +4,16 @@
 //! while translating conditioned [`baozi::Scene`] hierarchies, animations, morph tracks, and
 //! timeline markers into [`prepose_cook::RawSkeleton`] and [`prepose_cook::RawClip`].
 //!
+//! # Whole-scene DFS bone-indexing contract
+//!
+//! [`extract_skeleton`] (and its sibling `afterpose-baozi::extract_skeleton`) strictly indexes
+//! every reachable scene node in [`baozi::Scene::nodes_preorder`] order (`0..N`, `parent < child`).
+//! Do **not** build a skin-local bone subset from a single `baozi::Skin` when feeding cooked clips
+//! into `prepose` or handing poses off to `afterpose` — skinning palettes should remap via
+//! [`ExtractedSkeleton::joint_of`] / [`ExtractedSkeleton::node_of`] against this unified
+//! whole-scene skeleton so `prepose`, `afterpose`, and host mesh skinning share one exact joint
+//! index space.
+//!
 //! # Recommended workflow
 //!
 //! 1. Build an animation-only conditioning pipeline with [`conditioning_pipeline`] (built on
