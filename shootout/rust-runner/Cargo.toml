@@ -12,6 +12,6 @@ prepose = { path = "../../crates/prepose", features = ["std"] }
 prepose-cook = { path = "../../crates/prepose-cook", features = ["rayon"] }
 rayon = "1.12"
 serde_json = "1"
-gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "base64"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "base64"] }
 base64 = "0.23"
 sha2 = "0.11"

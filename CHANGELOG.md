@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `verim` to `0.4.2` across `prepose`, `prepose-baozi`, `gpu-verify`, and `shootout/rust-runner` lockfiles (maintaining 0-bit five-backend cross-ISA parity and MSRV `1.85`), simplified manifest dependency specs (`baozi` `"0.4"`, `gltf` `"1.4"`, `wasm-bindgen` `"0.2"`), and updated transitive lockfiles and docs site `astro` `7.5.4`.
+
 ## [0.4.0] - 2026-12-27
 
 ### Changed
