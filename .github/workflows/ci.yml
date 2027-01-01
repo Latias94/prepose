@@ -95,7 +95,7 @@ jobs:
           python3 -B scripts/generate_fuzz_seeds.py --self-test
           python3 -B shootout/run_shootout.py --self-test
           node scripts/run_wasi_parity.mjs --self-test
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny
       - run: |
@@ -231,7 +231,7 @@ jobs:
       - uses: ./.github/actions/install-rust
         with:
           components: clippy
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - if: runner.os != 'Linux'
