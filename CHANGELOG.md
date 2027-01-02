@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Updated `verim` to `0.4.3` across `prepose`, `prepose-baozi`, `gpu-verify`, and `shootout/rust-runner` lockfiles (preserving MSRV `1.85` and the 0-bit five-backend cross-ISA BLAKE3 parity digest) and updated docs site `astro` to `7.5.5`.
+- Updated `verim` to `0.4.4` across `prepose`, `prepose-baozi`, `gpu-verify`, and `shootout/rust-runner` lockfiles (preserving MSRV `1.85` and the 0-bit five-backend cross-ISA BLAKE3 parity digest), along with transitive lockfiles (`wasm-bindgen` `0.2.132`, `serde_json` `1.0.158`) and docs site `astro` `7.5.8`.
 
 ## [0.4.1] - 2026-12-30
 
